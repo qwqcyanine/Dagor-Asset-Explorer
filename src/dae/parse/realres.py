@@ -1448,7 +1448,7 @@ class GeomNodeTree(RealResData, ModelContainer):
 				
 				name += b
 			
-			return name.decode("ascii")
+			return decodeText(name)
 
 		def __init__(self, file:BinBlock, main:BinBlock, idx:int):
 			self.tm = self.readMatrix4x4(file)
@@ -1778,16 +1778,16 @@ class RendInst(RealResData, ModelContainer):
 		if texCnt == matCnt == 0xFFFFFFFF:
 			log.log("Pulling material and texture count from GameResDesc") # TODO
 
+			textures = AssetCacher.getModelTextures(self.name)
 			mats = AssetCacher.getModelMaterials(self.name)
 
-			if mats is None or len(mats) == 0:
+			if textures:
+				self._setTextures(textures)
+			else:
 				self._setTextureCount(0)
 				self._setMaterialCount(0)
 
-				self._setMaterials(None)
-			else:
-				self._setTextures(AssetCacher.getModelTextures(self.name))
-				self._setMaterials(mats)
+			self._setMaterials(mats if mats else None)
 
 		else:
 			self._setTextureCount(texCnt)
@@ -1799,12 +1799,19 @@ class RendInst(RealResData, ModelContainer):
 	
 	def _readTextures(self, file:BinBlock):
 		texMapSz = readInt(file)
+		start = file.tell()
 		texIndicesOfs = readInt(file)
 		texCnt = readInt(file)
 		
 		file.seek(8, 1)
+
+		if texCnt == 0:
+			file.seek(start + texMapSz, 0)
+			self._setTextures([])
+			return
 		
-		nameMap = readNameMap(file, texCnt, texIndicesOfs + 0x18, 0x10, self) # TODO: use readNameMap
+		nameMap = readNameMap(file, texCnt, start + texIndicesOfs, 0x10, self)
+		file.seek(start + texMapSz, 0)
 
 		self._setTextures(nameMap)
 
@@ -1826,7 +1833,7 @@ class RendInst(RealResData, ModelContainer):
 
 			self._setMatVData(None)
 
-			file.seek(0x20, 1)
+			file.seek(self.mvdHdrSz if not self.mvdHdrFlag else 0x20, 1)
 
 			return
 
@@ -1835,9 +1842,12 @@ class RendInst(RealResData, ModelContainer):
 
 	
 		if not self.mvdHdrFlag:
-			log.log("MVD flag not raised", LOG_WARN)
-
-			file.seek(0x10, 1)
+			# High bits of mvdHdrSz are unset when the MatVData block is stored uncompressed inline.
+			mvdStart = file.tell()
+			mvd = MatVData(file.readBlock(file.getSize() - mvdStart), self.name, self.textureCount, self.materialCount, textures = self.textures)
+			mvd.computeData()
+			file.seek(mvdStart + mvd.getTotalSize(), 0)
+			self._setMatVData(mvd)
 		else:
 			bin = CompressedData(file).decompressToBin()
 
@@ -1864,7 +1874,8 @@ class RendInst(RealResData, ModelContainer):
 		bsphRad = unpack("f", data.read(4))
 		bound0rad = unpack("f", data.read(4))
 
-		impostorDataOfs = readInt(data)
+		# Lower 16 bits hold the impostor data offset; extended 0x88 headers store flags in the upper 16 bits.
+		impostorDataOfs = readShort(data)
 		
 		self.__occ = tuple(self._readOcc(file) for i in SafeRange(self, self.lodCount))
 		
@@ -1943,7 +1954,7 @@ class RendInst(RealResData, ModelContainer):
 
 				verts, UVs = vertexData.getVertices(), vertexData.getUVs()
 
-				mdl.appendVerts(verts, UVs)
+				mdl.appendVerts(verts, UVs, scale = vertexData.isShortPos)
 
 				vertexDatas[elem.vData] = (vertexData, vOfs)
 
@@ -1983,13 +1994,14 @@ class RendInst(RealResData, ModelContainer):
 		obj = mdl.newObject(self.name)
 
 		mvd = self.mvd
-		mvd.computeData()
-		shaderMeshElems = self.__shaderMesh[lodId].shaderMesh.elems
+		if mvd is not None:
+			mvd.computeData()
+			shaderMeshElems = self.__shaderMesh[lodId].shaderMesh.elems
 
-		vertexDatas:list[list[MatVData.VertexData, int]] = [None for i in SafeRange(self, mvd.getVDCount())]
-		vertexOrder:dict[int, list[ShaderMesh.Elem]] = {}
+			vertexDatas:list[list[MatVData.VertexData, int]] = [None for i in SafeRange(self, mvd.getVDCount())]
+			vertexOrder:dict[int, list[ShaderMesh.Elem]] = {}
 
-		self._computeMvdShaderMesh(mvd, shaderMeshElems, mdl, obj, vertexDatas, vertexOrder)
+			self._computeMvdShaderMesh(mvd, shaderMeshElems, mdl, obj, vertexDatas, vertexOrder)
 
 		return mdl
 	
@@ -2136,7 +2148,8 @@ class DynModel(RendInst):
 	def generateMaterials(self):
 		if (not super().generateMaterials() 
 			or self.materials is not None
-			or self.skinnedMeshRes is None):
+			or self.skinnedMeshRes is None
+			or not self.skinnedMeshRes.mvd.hasMaterials):
 			return
 
 		self._setMaterials(self._generateMVDmaterials(self.skinnedMeshRes.mvd))
@@ -2204,14 +2217,15 @@ class DynModel(RendInst):
 
 		nameMap = []
 
-		prev = readLong(file) - 0x20
-		# TODO: read name map
-		for i in SafeRange(self, nameCnt):
-			next = nameCnt == i + 1 and -1 or readLong(file) - 0x20
-			
-			nameMap.append(nameMapData[prev:next].decode("utf-8").rstrip("\x00"),)
-			
-			prev = next
+		if nameCnt > 0:
+			prev = readLong(file) - 0x20
+			# TODO: read name map
+			for i in SafeRange(self, nameCnt):
+				next = nameCnt == i + 1 and -1 or readLong(file) - 0x20
+				
+				nameMap.append(decodeText(nameMapData[prev:next]).rstrip("\x00"),)
+				
+				prev = next
 		
 		self.__nodeNames = nameMap
 		
@@ -2465,7 +2479,7 @@ class CollisionGeom(RealResData, ModelContainer):
 	class CollNode(Terminable):
 		def readString(self, file:BinFile):
 			sz = readInt(file)
-			text = file.read(sz).decode()
+			text = decodeText(file.read(sz))
 
 			if sz & 3:
 				file.seek(4 - (sz & 3), 1)
@@ -2658,8 +2672,8 @@ class CollisionGeom(RealResData, ModelContainer):
 
 		for i, (verts, faces) in geoms.items():
 			r = recs[i]
-			name = names[r[0]:names.index(b"\0", r[0])].decode() if counts[9] else f"node{i}"
-			physMat = matNames[r[3]].decode() if 0 <= r[3] < len(matNames) else None
+			name = decodeText(names[r[0]:names.index(b"\0", r[0])]) if counts[9] else f"node{i}"
+			physMat = decodeText(matNames[r[3]]) if 0 <= r[3] < len(matNames) else None
 			tm = tms[i]
 			# TMatrix columns: x, y, z axes then translation; output stays in Dagor space like the render meshes
 			verts = tuple((

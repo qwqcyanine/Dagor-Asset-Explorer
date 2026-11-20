@@ -58,6 +58,11 @@
         <string>Map prop layout exporter</string>
        </attribute>
       </widget>
+      <widget class="InfantryTab" name="infantryTab">
+       <attribute name="title">
+        <string>Battlefield infantry model assembly</string>
+       </attribute>
+      </widget>
      </widget>
     </item>
    </layout>
@@ -162,6 +167,12 @@
    <class>MapTab</class>
    <extends>QWidget</extends>
    <header>gui.mapDialog</header>
+   <container>1</container>
+  </customwidget>
+  <customwidget>
+   <class>InfantryTab</class>
+   <extends>QWidget</extends>
+   <header>gui.infantryDialog</header>
    <container>1</container>
   </customwidget>
  </customwidgets>

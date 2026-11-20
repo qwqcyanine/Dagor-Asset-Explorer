@@ -186,7 +186,7 @@ def cacheHQTextures(gameRoot:str, textures:list[str]):
 	want = {t.split("*")[0] for t in textures or ()}
 	found = 0
 	packs = (
-		glob(path.join(gameRoot or "", "content.hq", "hq_tex", "res", "**", "*.dxp.bin"), recursive = True) +
+		glob(path.join(gameRoot or "", "content.hq", "*", "res", "**", "*.dxp.bin"), recursive = True) +
 		glob(path.join(gameRoot or "", "content", "base", "res", "**", "*-hq.dxp.bin"), recursive = True)
 	) if want else ()
 

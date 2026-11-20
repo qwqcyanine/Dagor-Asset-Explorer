@@ -49,7 +49,8 @@ def loadDiffuse(mat:MaterialData):
 		return None
 
 	try:
-		img = Image.open(BytesIO(getBestTex(mat, ddsx).getDDS()))
+		best = getBestTex(mat, ddsx)
+		img = getattr(best, "pilImage", None) or Image.open(BytesIO(best.getDDS()))
 		# alpha holds masks in most Dagor shaders, not transparency
 		img = img.convert("RGB").transpose(Image.FLIP_TOP_BOTTOM)
 

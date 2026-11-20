@@ -163,7 +163,22 @@ class DDSx(Packed):
 		return "ddsx"
 	
 	def __repr__(self):
+		if getattr(self, "_DDSx__rawDDS", None) is not None:
+			return f"<DDsX {self.name}: rawDDS {len(self.__rawDDS)}b>"
 		return f"<DDsX {self.name}: {self.__header.getFormattedData()}>"
+
+	@classmethod
+	def fromDDS(cls, name:str, ddsBytes:bytes, width:int, height:int, parentName:str = "infantry", image = None):
+		obj = object.__new__(cls)
+		Packed.__init__(obj, f"{parentName}.dxp.bin", name, len(ddsBytes), 0)
+		obj._setName(name.split('*')[0].split('$')[0])
+		obj.__singleFile = False
+		obj.__rawDDS = ddsBytes
+		obj.pilImage = image
+		obj.__pixelCnt = max(1, int(width)) * max(1, int(height))
+		obj.__header = None
+		obj._setValid()
+		return obj
 
 	def __init__(self, 
 	      filePath:str, 
@@ -216,10 +231,14 @@ class DDSx(Packed):
 
 	
 	def getPixelCnt(self):
+		if getattr(self, "_DDSx__rawDDS", None) is not None:
+			return self.__pixelCnt
 		return self.__header.w * self.__header.h
 	
 	def getMipSize(self, width:int, height:int, dxtVersion:bytes):
-		if dxtVersion in (b"\x15\x00\x00\x00", b" \x00\x00\x00"):
+		if dxtVersion == b"q\x00\x00\x00":
+			return max(1, width) * max(1, height) * 8
+		elif dxtVersion in (b"\x15\x00\x00\x00", b" \x00\x00\x00"):
 			return max(1, width) * max(1, height) * 4
 		elif dxtVersion in (b"2\x00\x00\x00", b"\x1c\x00\x00\x00"):
 			return max(1, width) * max(1, height)
@@ -242,6 +261,9 @@ class DDSx(Packed):
 		self._save(output, self.__header.getBin() + self.getBin().read())
 
 	def getDDS(self):
+		if getattr(self, "_DDSx__rawDDS", None) is not None:
+			return self.__rawDDS
+
 		log.log(f"Converting {self.name} to DDS")
 		log.addLevel()
 
@@ -685,6 +707,12 @@ class MaterialData(Terminable):
 			opacity = self.getParams().get("opacity")
 			if opacity is not None:
 				components.append(opacity.replace('.', ''))
+
+		# Infantry wearables reuse one grayscale tex_d across distinct camo/solid material_id zones.
+		if self.cls == "dynamic_sheen_camo":
+			matId = self.getParams().get("material_id")
+			if matId is not None and matId != "":
+				components.append(f"m{matId}")
 
 		return "_".join(components)
 

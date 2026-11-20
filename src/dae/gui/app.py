@@ -14,6 +14,7 @@ from PyQt5.QtGui import QIcon, QStandardItem
 from gui.customtreeview import CustomTreeView, AssetItem, FolderItem, SimpleItem
 from gui.progressDialog import ProgressDialog, BusyProgressDialog, MessageBox
 from gui.mapDialog import MapTab
+from gui.infantryDialog import InfantryTab
 from util.misc import openFile, getResPath, getUIPath
 from util.assetmanager import AssetManager
 from util.settings import SETTINGS
@@ -93,6 +94,7 @@ class MainWindow(QMainWindow):
 	# actionOpenMap:QAction
 
 	mapTab:MapTab
+	infantryTab:InfantryTab
 
 	def __init__(self):
 		super().__init__()
@@ -131,6 +133,7 @@ class MainWindow(QMainWindow):
 		self.cachedIcons:dict[str:QIcon] = {}
 
 		self.mapTab.mainWindow = self
+		self.infantryTab.mainWindow = self
 		
 		self.show()
 

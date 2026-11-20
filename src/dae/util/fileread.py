@@ -217,6 +217,12 @@ def readEx(bytes:int, file:BufferedReader, signed = False):
 def readByte(file:BufferedReader) -> int:
 	return readEx(1,file)
 
+def decodeText(data:bytes) -> str:
+	try:
+		return data.decode("utf-8")
+	except UnicodeDecodeError:
+		return data.decode("cp1251", errors = "replace")
+
 def readNameMap(file:BufferedReader, cnt:int, indicesOfs:int, ofs:int, parent = None, longs = False) -> list[str]:
 	nameMapData = file.read(indicesOfs - file.tell())
 
@@ -230,7 +236,7 @@ def readNameMap(file:BufferedReader, cnt:int, indicesOfs:int, ofs:int, parent = 
 	for i in rangeFunc(cnt):
 		next = -1 if cnt == i + 1 else readFunc(file) - ofs
 		
-		nameMap.append(nameMapData[prev:next].decode("utf-8").rstrip("\x00"),)
+		nameMap.append(decodeText(nameMapData[prev:next]).rstrip("\x00"),)
 		
 		prev = next
 	

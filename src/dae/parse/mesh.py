@@ -550,7 +550,7 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 			  },
 			4:{
 				20:(PADDING(4), SHORT_VERTEX(), PADDING(6), SHORT_UV()),
-				# 24: # tree_02_dstr (wt)
+				24:(FLOAT_VERTEX(), PADDING(4), SHORT_UV(), PADDING(4)),
 				28:(FLOAT_VERTEX(), PADDING(4), FLOAT_UV(), PADDING(4)),
 			  },
 			5:{
@@ -568,7 +568,7 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 			15:{
 				24:(PADDING(8), SHORT_VERTEX(), PADDING(6), SHORT_UV()),
 			 	28:(FLOAT_VERTEX(), PADDING(8), SHORT_UV(), PADDING(4)),
-				32:(FLOAT_VERTEX(), PADDING(20), NO_UV())
+				32:(FLOAT_VERTEX(), PADDING(4), FLOAT_UV(), PADDING(8))
 			  },
 			16:{
 				28:(PADDING(12), SHORT_VERTEX(), PADDING(6), SHORT_UV()),
@@ -585,6 +585,7 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 				32:(FLOAT_VERTEX(), PADDING(4), FLOAT_UV(), PADDING(8))
 			  },
 			26:{
+				28:(PADDING(4), SHORT_VERTEX(), PADDING(6), SHORT_UV(), PADDING(8)),
 				32:(PADDING(4), FLOAT_VERTEX(), PADDING(4), SHORT_UV(), PADDING(8))
 			},
 			27:{
@@ -616,18 +617,19 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 			else:
 				log.log(f"Processing {vCnt} vertices vFormat={format} vStride={vStride}")
 
-				# one buffer can hold shaders with different channel orders: skinned verts put pos (short4, w=0x7fff) first, uv at +12
-				posFirst = (format, vStride) == (15, 24)
+				# one buffer can hold shaders with different channel orders: pos-first verts put short4 pos (w=0x7fff) before uv and skin
+				posFirstOfs = 0 if (format, vStride) == (15, 24) else (4 if (format, vStride) == (16, 28) else None)
+				self.__isShortPos = any(isinstance(p, self.SHORT_VERTEX) for p in parser)
 
 				for i in SafeRange(self, vCnt):
-					if posFirst:
+					if posFirstOfs is not None:
 						raw = file.read(vStride)
 
-						if raw[6:8] == b"\xff\x7f":
-							x, y, z, u, v = unpack("<3h6x2h", raw[:16])
+						if raw[posFirstOfs + 6:posFirstOfs + 8] == b"\xff\x7f":
+							x, y, z, u, v = unpack("<3h6x2h", raw[posFirstOfs:posFirstOfs + 16])
 							verts[i] = [x / 32768, y / 32768, z / 32768]
 							UVs[i] = (u / 4096, 1 + (-v / 4096))
-							skin[i] = self.__readSkin(raw, 16)
+							skin[i] = self.__readSkin(raw, posFirstOfs + 16)
 
 							continue
 
@@ -651,7 +653,20 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 			self.__UVs = UVs
 			self.__skin = skin
 
-		SKIN_OFFSETS = {(15, 24):0, (16, 28):4}
+		SKIN_OFFSETS = {
+			(15, 24): 0,
+			(15, 32): 24,
+			(16, 28): 4,
+			(25, 24): 16,
+			(25, 28): 20,
+			(25, 32): 24,
+			(26, 28): 20,
+			(26, 32): 24,
+		}
+
+		@property
+		def isShortPos(self):
+			return self.__isShortPos
 
 		@staticmethod
 		def __readSkin(raw:bytes, ofs:int):
@@ -748,6 +763,12 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 
 	def getVDCount(self):
 		return len(self.__gvdata)
+
+	def getTotalSize(self):
+		if not self.__dataComputed:
+			self.computeData()
+
+		return self.__vdStartOfs + sum(gv.getFullVertexDataSz() for gv in self.__gvdata)
 	
 	def getVertexDataByLOD(self, lodId:int):
 		if not self.__dataComputed:

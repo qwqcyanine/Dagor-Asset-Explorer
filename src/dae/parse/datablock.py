@@ -19,6 +19,7 @@ class DataBlock:
 		self.__sharedBlk:SharedDataBlock = sharedBlk
 
 		self.__dataBlocks:list[DataBlock] = []
+		self.__childrenByName:dict[str, DataBlock] = None
 	
 	def __repr__(self):
 		return f"<blk nid={self.__nameId} pcnt={self.__paramsCount} bcnt={self.__blocksCount} fblock={self.__firstBlockId} ofs={self.__ofs}>"
@@ -38,6 +39,7 @@ class DataBlock:
 	def addDataBlock(self, blk):
 		blk.__parent = self
 		self.__dataBlocks.append(blk)
+		self.__childrenByName = None
 
 	def getNameId(self):
 		return self.__nameId
@@ -75,10 +77,19 @@ class DataBlock:
 	def getBlock(self, index:int):
 		return self.__dataBlocks[index]
 	
+	def _getChildMap(self):
+		if self.__childrenByName is None:
+			sb = self.__sharedBlk or self
+			byName = {}
+			for blk in self.__dataBlocks:
+				nm = sb.getBlockName(blk.__nameId - 1)
+				if nm not in byName:
+					byName[nm] = blk
+			self.__childrenByName = byName
+		return self.__childrenByName
+
 	def getByName(self, index:str):
-		for blk in self.__dataBlocks:
-			if self.__sharedBlk.getBlockName(blk.__nameId - 1) == index:
-				return blk
+		return self._getChildMap().get(index)
 	
 	def getParamName(self, pId:int):
 		if pId < 0 or pId >= self.getParamsCount():
@@ -122,15 +133,8 @@ class DataBlock:
 		blockType = flags & 0xF000000
 
 		if blockType == 0x1000000:
-			dataSlice = data[val:]
-
-			val = ""
-
-			for k, c in enumerate(dataSlice):
-				if c == 0:
-					val += dataSlice[:k].decode("ascii")
-
-					break
+			end = data.find(0, val)
+			val = decodeText(data[val:] if end == -1 else data[val:end])
 			
 		elif blockType == 0x2000000:
 			pass # this blocktype means val = val, in gameresdesc it means val = tex[val], which implies that val is a tex idx
@@ -167,18 +171,10 @@ class SharedDataBlock(DataBlock):
 		return self.sharedNameMap[index]
 
 	def getByName(self, index:str):
-		if not index in self.sharedNameMap:
+		blk = super().getByName(index)
+		if blk is None:
 			raise IndexError(index)
-		else:
-			i = self.sharedNameMap.index(index)
-
-			for blk in self.getChildren():
-				nid = blk.getNameId() - 1
-				
-				if i == nid:
-					return blk
-				
-			raise IndexError(index)
+		return blk
 
 
 def loadDataBlock(file:BinFile):

@@ -583,7 +583,6 @@ class PreviewModel(CustomAction):
 			PreviewDialog(self.mainWindow, self.taskTitle, parts).show()
 
 
-
 def _resolveVtfFormat(action) -> str:
 	fmt = getattr(action, "vtfFormat", None)
 	if fmt not in (VTF_FORMAT_DXT5, VTF_FORMAT_RGBA8888):
