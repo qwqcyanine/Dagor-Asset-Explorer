@@ -1,18 +1,23 @@
 """Auto-detect and assemble War Thunder pkg_infantry character models."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from glob import glob
 import hashlib
 from io import BytesIO
-from os import listdir, path
+from os import listdir, makedirs, path, remove, rmdir
 import re
+import shutil
+from subprocess import Popen
+from threading import Event
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter
 
 import util.log as log
 from parse.gameres import GameResDesc, GameResourcePack
 from parse.material import DDSx, DDSxTexturePack2, MaterialData, getBestTex
-from parse.realres import CollisionGeom, DynModel, GeomNodeTree, Model
+from parse.realres import CollisionGeom, DynModel, GeomNodeTree, Model, SourceModel
 from util.assetcacher import AssetCacher
+from util.enums import TEXTURE_NORMAL, VTF_FORMAT_DXT5
 from util.glide import findGameRoot
 from util.vromfs import VROMFS
 
@@ -49,6 +54,7 @@ SLOT_SPECS = (
 	("rear_belt_l", "Rear belt pouch L"),
 	("rear_belt_c", "Rear belt pouch C"),
 	("rear_belt_r", "Rear belt pouch R"),
+	("weapon", "Weapon (held)"),
 )
 SLOT_ORDER = tuple(s for s, _ in SLOT_SPECS)
 SLOT_LABELS = dict(SLOT_SPECS)
@@ -65,6 +71,14 @@ _WEARABLE_EQUIP_GRPS = {
 	"plate_carriers.grp",
 	"pouches.grp",
 	"scarfs.grp",
+}
+_WEAPON_GRPS = {
+	"weapons_modern.grp",
+	"weapons_usa.grp",
+	"weapons_ussr.grp",
+	"weapons_cold.grp",
+	"weapons_germany.grp",
+	"lewis_gun.grp",
 }
 _SKIP_CHAR_GRPS = {
 	"game_logic.grp",
@@ -282,7 +296,12 @@ class InfantryCatalog:
 		self.presets: list[InfantryPreset] = []
 		self.hasTemplates: bool = False
 		self._texPacksIndexed: bool = False
+		self._fallbackTexIndexed: bool = False
 		self._texIndex: dict[str, DDSx] = {}
+		self._bakeCache: dict[str, tuple[str, DDSx]] = {}
+		self._decodedBaseCache: dict[tuple[str, int], tuple[np.ndarray, np.ndarray, int, int]] = {}
+		self._decodedCamoCache: dict[str, np.ndarray] = {}
+		self._partModelCache: dict[tuple[str, int], Model] = {}
 
 	@classmethod
 	def fromRoot(cls, pkgRoot: str, gameRoot: str | None = None) -> "InfantryCatalog":
@@ -298,9 +317,10 @@ class InfantryCatalog:
 			_ensureDescLoaded(path.join(self.gameRoot, "content", "base", "res", "dynModelDesc.bin"))
 
 	def _scanGrps(self):
+		equipGrps = _WEARABLE_EQUIP_GRPS | _WEAPON_GRPS
 		sources = [
 			(path.join(self.pkgRoot, "res", "pkg_infantry_characters"), lambda fn: fn not in _SKIP_CHAR_GRPS),
-			(path.join(self.pkgRoot, "res", "pkg_infantry_equipment"), lambda fn: fn in _WEARABLE_EQUIP_GRPS),
+			(path.join(self.pkgRoot, "res", "pkg_infantry_equipment"), lambda fn: fn in equipGrps),
 		]
 		if self.gameRoot:
 			sources.append((
@@ -372,10 +392,44 @@ class InfantryCatalog:
 				for sl in _asList(eq.get("slot")):
 					if isinstance(sl, str) and sl in SLOT_LABELS:
 						bySlot.setdefault(sl, []).append((tname, _niceTemplateLabel(tname, stem)))
+			self._populateWeaponOptions(bySlot)
 			self.slotOptions = bySlot
 			self._loadOfficialPresets(vfs)
 		else:
 			self._buildFallbackCatalog()
+
+	def _populateWeaponOptions(self, bySlot: dict[str, list[tuple[str, str]]]):
+		weaponStems = {stem for stem, grpFn in self.stemGrpFile.items() if grpFn in _WEAPON_GRPS}
+		if not weaponStems:
+			return
+		bestByStem: dict[str, tuple[int, str, str]] = {}
+		for tname in sorted(self.rawTemplates):
+			r = self.resolveTemplate(tname)
+			res = r.get("animchar__res")
+			if not isinstance(res, str):
+				continue
+			stem = _modelStem(res)
+			if stem not in weaponStems:
+				continue
+			isGun = r.get("gun_attach__slot") == "weapon" or tname.endswith("_gun")
+			hasSlot = bool(r.get("item__weapSlots:array")) or "melee" in tname
+			if not (isGun or hasSlot):
+				continue
+			rank = 2 if isGun else 1
+			loc = r.get("gun__locName")
+			label = loc.strip() if isinstance(loc, str) and loc.strip() else stem.replace("_", " ")
+			prev = bestByStem.get(stem)
+			if prev is None or rank > prev[0]:
+				bestByStem[stem] = (rank, tname, label)
+		opts: list[tuple[str, str]] = []
+		for stem in sorted(weaponStems):
+			if stem in bestByStem:
+				_, tname, label = bestByStem[stem]
+				opts.append((tname, label))
+			else:
+				opts.append((stem, stem.replace("_", " ")))
+		opts.sort(key=lambda x: x[1].lower())
+		bySlot["weapon"] = opts
 
 	def resolveTemplate(self, name: str) -> dict:
 		if not name:
@@ -505,6 +559,8 @@ class InfantryCatalog:
 					slot = "chest_vest"
 				else:
 					slot = "rear_belt_r"
+			elif grpFn in _WEAPON_GRPS:
+				slot = "weapon"
 			else:
 				slot = _GRP_FALLBACK_SLOT.get(grpFn)
 			if slot:
@@ -529,6 +585,16 @@ class InfantryCatalog:
 					return sl, item
 		return None, None
 
+	def _indexPackFiles(self, packs: list[str]):
+		for fp in packs:
+			try:
+				for tex in DDSxTexturePack2(fp).getPackedFiles():
+					prev = self._texIndex.get(tex.name)
+					if prev is None or tex.getPixelCnt() > prev.getPixelCnt():
+						self._texIndex[tex.name] = tex
+			except Exception:
+				continue
+
 	def _buildTextureIndex(self):
 		if self._texPacksIndexed:
 			return
@@ -550,21 +616,20 @@ class InfantryCatalog:
 				for fn in sorted(listdir(d)):
 					if fn.endswith(".dxp.bin"):
 						packs.append(path.join(d, fn))
-		for fallback in (
-			path.join(self.pkgRoot, "res", "pkg_infantry_zzz-tq_pack.dxp.bin"),
-			path.join(self.gameRoot, "content", "base", "res", "zzz-tq_pack.dxp.bin") if self.gameRoot else "",
-		):
-			if fallback and path.isfile(fallback):
-				packs.append(fallback)
+		self._indexPackFiles(packs)
 
-		for fp in packs:
-			try:
-				for tex in DDSxTexturePack2(fp).getPackedFiles():
-					prev = self._texIndex.get(tex.name)
-					if prev is None or tex.getPixelCnt() > prev.getPixelCnt():
-						self._texIndex[tex.name] = tex
-			except Exception:
-				continue
+	def _buildFallbackTextureIndex(self):
+		if self._fallbackTexIndexed:
+			return
+		self._fallbackTexIndexed = True
+		packs = [
+			p for p in (
+				path.join(self.pkgRoot, "res", "pkg_infantry_zzz-tq_pack.dxp.bin"),
+				path.join(self.gameRoot, "content", "base", "res", "zzz-tq_pack.dxp.bin") if self.gameRoot else "",
+			)
+			if p and path.isfile(p)
+		]
+		self._indexPackFiles(packs)
 
 	def ensureTextures(self, wantNames: set[str], preferHQ: bool = True) -> int:
 		"""Cache only the textures needed by the assembled character (preferring HQ packs)."""
@@ -579,6 +644,9 @@ class InfantryCatalog:
 		if not need:
 			return 0
 		self._buildTextureIndex()
+		# Only scan the huge global zzz-tq_pack fallbacks if a requested texture is missing from infantry packs
+		if any(n not in self._texIndex for n in need):
+			self._buildFallbackTextureIndex()
 		added = 0
 		for n in need:
 			tex = self._texIndex.get(n)
@@ -602,6 +670,72 @@ def _parseFloats(val, default):
 		return default
 
 
+# 8-bit / 12-bit sRGB LUTs: np.power on 1024² float arrays is ~10x slower
+_LUT_IN = (np.arange(256, dtype=np.float32) / 255.0) ** 2.2
+_LUT_OUT = np.rint((np.arange(4096, dtype=np.float32) / 4095.0) ** (1.0 / 2.2) * 255.0).astype(np.uint8)
+
+
+def _decodeBaseTex(baseDDS: bytes, maxSize: int) -> tuple[np.ndarray, np.ndarray, int, int]:
+	with Image.open(BytesIO(baseDDS)) as img:
+		img = img.convert("RGBA")
+		# shortcut: bake capped at maxSize px, raise if 2K texels matter
+		if max(img.size) > maxSize:
+			k = maxSize / max(img.size)
+			img = img.resize((max(1, round(img.width * k)), max(1, round(img.height * k))), Image.Resampling.BOX)
+		base = np.asarray(img)
+	h, w = base.shape[:2]
+	baseLin = _LUT_IN[base[..., :3]]
+	alpha = base[..., 3:4].astype(np.float32) * np.float32(1.0 / 255.0)
+	return baseLin, alpha, w, h
+
+
+def _decodeCamoTex(camoDDS: bytes) -> np.ndarray:
+	with Image.open(BytesIO(camoDDS)) as cimg:
+		camo = np.asarray(cimg.convert("RGB"))
+	return _LUT_IN[camo]
+
+
+def _bakeSheenCamoArrays(
+	baseLin: np.ndarray,
+	alpha: np.ndarray,
+	w: int,
+	h: int,
+	camoLin: np.ndarray | None = None,
+	scaleOffset: tuple[float, float, float, float] = (1.0, 1.0, 0.0, 0.0),
+	solidColor: tuple[float, ...] | None = None,
+	colorMult: float = 1.0,
+	encodeDDS: bool = True,
+) -> tuple[bytes | None, int, int, Image.Image]:
+	invAlpha = (np.float32(1.0) - alpha) * np.float32(colorMult)
+	if camoLin is not None:
+		ch, cw = camoLin.shape[:2]
+		su, sv, ou, ov = scaleOffset
+		us = np.floor(((np.linspace(0.0, 1.0, w, endpoint=False) * su + ou) % 1.0) * cw).astype(np.int32) % cw
+		vs = np.floor(((np.linspace(0.0, 1.0, h, endpoint=False) * sv + ov) % 1.0) * ch).astype(np.int32) % ch
+		buf = camoLin[vs[:, None], us[None, :]]
+		buf *= invAlpha
+		buf += alpha
+		buf *= baseLin
+	elif solidColor is not None:
+		tintLin = np.power(np.clip(np.asarray(solidColor[:3], dtype=np.float32), 0.0, 1.0), 2.2)
+		buf = invAlpha * tintLin
+		buf += alpha
+		buf *= baseLin
+	else:
+		raise ValueError("Either camoLin or solidColor is required")
+
+	np.clip(buf, 0.0, 1.0, out=buf)
+	buf *= np.float32(4095.0)
+	np.rint(buf, out=buf)
+	out = np.empty((h, w, 4), dtype=np.uint8)
+	out[..., :3] = _LUT_OUT[buf.astype(np.int32)]
+	out[..., 3] = 255
+
+	image = Image.fromarray(out, "RGBA")
+	ddsBytes = DDSx.packUncompressedDDS(out) if encodeDDS else None
+	return ddsBytes, w, h, image
+
+
 def bakeSheenCamoDDS(
 	baseDDS: bytes,
 	camoDDS: bytes | None = None,
@@ -609,45 +743,21 @@ def bakeSheenCamoDDS(
 	solidColor: tuple[float, ...] | None = None,
 	colorMult: float = 1.0,
 	maxSize: int = 1024,
-) -> tuple[bytes, int, int]:
+	encodeDDS: bool = True,
+) -> tuple[bytes | None, int, int, Image.Image | None]:
 	"""Composite Dagor dynamic_sheen_camo in linear RGB (alpha=0 receives camo/solid, alpha=1 keeps base)."""
-	with Image.open(BytesIO(baseDDS)) as img:
-		img = img.convert("RGBA")
-		# shortcut: bake capped at maxSize px (a 2048² bake costs ~0.7s, ~60 per soldier), raise if 2K texels matter
-		if max(img.size) > maxSize:
-			k = maxSize / max(img.size)
-			img = img.resize((max(1, round(img.width * k)), max(1, round(img.height * k))), Image.Resampling.BOX)
-		base = np.asarray(img)
-	h, w = base.shape[:2]
-	# 8-bit LUTs: np.power on 2048² float arrays is ~10x slower
-	lutIn = (np.arange(256, dtype=np.float32) / 255.0) ** 2.2
-	lutOut = np.rint((np.arange(4096, dtype=np.float32) / 4095.0) ** (1.0 / 2.2) * 255.0).astype(np.uint8)
-	baseLin = lutIn[base[..., :3]]
-	alpha = base[..., 3:4].astype(np.float32) / 255.0
-
-	if camoDDS is not None:
-		with Image.open(BytesIO(camoDDS)) as cimg:
-			camo = np.asarray(cimg.convert("RGB"))
-		ch, cw = camo.shape[:2]
-		su, sv, ou, ov = scaleOffset
-		us = np.floor(((np.linspace(0.0, 1.0, w, endpoint=False) * su + ou) % 1.0) * cw).astype(np.int32) % cw
-		vs = np.floor(((np.linspace(0.0, 1.0, h, endpoint=False) * sv + ov) % 1.0) * ch).astype(np.int32) % ch
-		tintLin = lutIn[camo[vs[:, None], us[None, :]]]
-	elif solidColor is not None:
-		tintLin = np.power(np.clip(np.asarray(solidColor[:3], dtype=np.float32), 0.0, 1.0), 2.2)
-	else:
+	baseLin, alpha, w, h = _decodeBaseTex(baseDDS, maxSize)
+	camoLin = _decodeCamoTex(camoDDS) if camoDDS is not None else None
+	if camoLin is None and solidColor is None:
 		return baseDDS, w, h, None
-
-	outLin = baseLin * tintLin * float(colorMult) * (1.0 - alpha) + baseLin * alpha
-	out = np.empty((h, w, 4), dtype=np.uint8)
-	out[..., :3] = lutOut[np.rint(np.clip(outLin, 0.0, 1.0) * 4095.0).astype(np.int32)]
-	out[..., 3] = 255
-
-	image = Image.fromarray(out, "RGBA")
-	buf = BytesIO()
-	image.save(buf, format="DDS")
-	# PIL reads uncompressed DDS very slowly (~15s at 2048²), so keep the decoded image for previews
-	return buf.getvalue(), w, h, image
+	return _bakeSheenCamoArrays(
+		baseLin, alpha, w, h,
+		camoLin=camoLin,
+		scaleOffset=scaleOffset,
+		solidColor=solidColor,
+		colorMult=colorMult,
+		encodeDDS=encodeDDS,
+	)
 
 
 def _cloneMaterial(mat: MaterialData, texReplace: dict[str, str] | None = None) -> MaterialData:
@@ -677,17 +787,10 @@ def _getCamoOverrides(tmpl: dict) -> list[dict]:
 	return [v for v in co.values() if isinstance(v, dict)]
 
 
-def _applyMaterialOverrides(
-	mat: MaterialData,
-	tmpl: dict,
-	applyCamo: bool,
-	bakeCache: dict[str, tuple[str, DDSx]],
-) -> MaterialData:
-	texReplace = tmpl.get("animchar__objTexReplace:object")
-	clone = _cloneMaterial(mat, texReplace if isinstance(texReplace, dict) else None)
-	if not applyCamo or clone.cls != "dynamic_sheen_camo" or clone.diffuse is None:
-		return clone
-
+def _extractSheenRecipe(clone: MaterialData, tmpl: dict):
+	"""Return (camoName, scaleOffset, solidColor, colorMult) for dynamic_sheen_camo, or None if plain."""
+	if clone.cls != "dynamic_sheen_camo" or clone.diffuse is None:
+		return None
 	params = clone.getParams()
 	matId = None
 	if "material_id" in params:
@@ -724,52 +827,240 @@ def _applyMaterialOverrides(
 
 	slots = clone.getTextureSlots()
 	camoTex = None if forceSolid else (slots[4] if len(slots) > 4 else None)
-	if camoTex is None and solidColor is None:
-		return clone
-
-	baseName = MaterialData.getTexFileName(clone.diffuse)
 	camoName = MaterialData.getTexFileName(camoTex) if camoTex else ""
-	sig = f"{baseName}|{camoName}|{scaleOffset}|{solidColor}|{colorMult:.4f}"
-	digest = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:8]
-	bakedTexName = f"{baseName}_c{digest}"
+	if not camoName and solidColor is None:
+		return None
+	return (camoName, tuple(round(float(x), 4) for x in scaleOffset), tuple(round(float(x), 4) for x in solidColor[:3]) if solidColor else None, round(float(colorMult), 4))
 
-	if bakedTexName not in bakeCache:
+
+def _rasterizeUvMask(faces: list[tuple[int, int, int]], uvs, w: int, h: int, pad: int = 3) -> np.ndarray:
+	"""Rasterize face UVs into a boolean (h, w) mask with gutter padding to prevent mipmap seam bleeding."""
+	# Rasterize at <=256px so MaxFilter dilation runs in ~5ms instead of ~250ms at 1024², then upscale nearest
+	mw, mh = min(w, 256), min(h, 256)
+	im = Image.new("L", (mw, mh), 0)
+	draw = ImageDraw.Draw(im)
+	wf, hf = float(mw - 1), float(mh - 1)
+	for f in faces:
+		u0, v0 = uvs[f[0]]
+		u1, v1 = uvs[f[1]]
+		u2, v2 = uvs[f[2]]
+		y0, y1, y2 = 1.0 - v0, 1.0 - v1, 1.0 - v2
+		du = float(int(min(u0, u1, u2) // 1.0))
+		dy = float(int(min(y0, y1, y2) // 1.0))
+		u0 -= du; u1 -= du; u2 -= du
+		y0 -= dy; y1 -= dy; y2 -= dy
+		draw.polygon(((u0 * wf, y0 * hf), (u1 * wf, y1 * hf), (u2 * wf, y2 * hf)), fill=255)
+		wrapU = max(u0, u1, u2) > 1.0
+		wrapY = max(y0, y1, y2) > 1.0
+		if wrapU:
+			draw.polygon((((u0 - 1.0) * wf, y0 * hf), ((u1 - 1.0) * wf, y1 * hf), ((u2 - 1.0) * wf, y2 * hf)), fill=255)
+		if wrapY:
+			draw.polygon(((u0 * wf, (y0 - 1.0) * hf), (u1 * wf, (y1 - 1.0) * hf), (u2 * wf, (y2 - 1.0) * hf)), fill=255)
+		if wrapU and wrapY:
+			draw.polygon((((u0 - 1.0) * wf, (y0 - 1.0) * hf), ((u1 - 1.0) * wf, (y1 - 1.0) * hf), ((u2 - 1.0) * wf, (y2 - 1.0) * hf)), fill=255)
+	if pad >= 3:
+		im = im.filter(ImageFilter.MaxFilter(pad))
+	if (mw, mh) != (w, h):
+		im = im.resize((w, h), Image.Resampling.NEAREST)
+	return np.asarray(im) > 0
+
+
+def _bakeAtlasGroup(
+	baseName: str,
+	repClone: MaterialData,
+	zoneEntries: list[tuple[tuple | None, list[tuple[int, int, int]]]],
+	uvs,
+	catalog: InfantryCatalog,
+	maxTexSize: int,
+) -> tuple[str, str] | None:
+	"""Composite one or more material_id recipes sharing a UV atlas into a single cached baked DDSx."""
+	# Order zones by descending face count so the largest zone paints the full background/gutters
+	zoneEntries = sorted(zoneEntries, key=lambda e: -len(e[1]))
+	sigParts = [f"{baseName}|{maxTexSize}"]
+	for recipe, faces in zoneEntries:
+		sigParts.append(f"{recipe}:{len(faces)}")
+	digest = hashlib.sha1("|".join(sigParts).encode("utf-8")).hexdigest()[:8]
+	bakedTexName = f"{baseName}_a{digest}"
+
+	bakeCache = catalog._bakeCache
+	if bakedTexName in bakeCache:
+		bakedDDSx = bakeCache[bakedTexName][1]
+		if not AssetCacher.getCachedAsset(DDSx, bakedTexName):
+			AssetCacher.cacheAsset(bakedDDSx)
+		return bakedTexName, digest
+
+	baseKey = (baseName, maxTexSize)
+	baseDecoded = catalog._decodedBaseCache.get(baseKey)
+	if baseDecoded is None:
 		baseCached = AssetCacher.getCachedAsset(DDSx, baseName)
 		if not baseCached:
-			return clone
-		camoDDS = None
-		if camoName:
-			camoCached = AssetCacher.getCachedAsset(DDSx, camoName)
-			if camoCached:
-				camoDDS = getBestTex(clone, camoCached).getDDS()
-		if camoDDS is None and solidColor is None:
-			return clone
-		ddsBytes, w, h, bakedImg = bakeSheenCamoDDS(
-			getBestTex(clone, baseCached).getDDS(),
-			camoDDS=camoDDS,
+			return None
+		baseDecoded = _decodeBaseTex(getBestTex(repClone, baseCached).getDDS(), maxTexSize)
+		catalog._decodedBaseCache[baseKey] = baseDecoded
+	baseLin, alpha, w, h = baseDecoded
+
+	def getCamoLin(camoName: str):
+		if not camoName:
+			return None
+		c = catalog._decodedCamoCache.get(camoName)
+		if c is None:
+			cc = AssetCacher.getCachedAsset(DDSx, camoName)
+			if cc:
+				c = _decodeCamoTex(getBestTex(repClone, cc).getDDS())
+				catalog._decodedCamoCache[camoName] = c
+		return c
+
+	def evalFull(recipe):
+		if recipe is None:
+			out = np.empty((h, w, 4), dtype=np.uint8)
+			out[..., :3] = _LUT_OUT[np.rint(np.clip(baseLin, 0.0, 1.0) * 4095.0).astype(np.int32)]
+			out[..., 3] = 255
+			return out
+		camoName, scaleOffset, solidColor, colorMult = recipe
+		camoLin = getCamoLin(camoName)
+		if camoLin is None and solidColor is None:
+			return evalFull(None)
+		_, _, _, img = _bakeSheenCamoArrays(
+			baseLin, alpha, w, h,
+			camoLin=camoLin,
 			scaleOffset=scaleOffset,
 			solidColor=solidColor,
 			colorMult=colorMult,
+			encodeDDS=False,
 		)
-		bakedDDSx = DDSx.fromDDS(bakedTexName, ddsBytes, w, h, parentName="infantry_camo", image=bakedImg)
-		if not AssetCacher.getCachedAsset(DDSx, bakedTexName):
-			AssetCacher.cacheAsset(bakedDDSx)
-		bakeCache[bakedTexName] = (bakedTexName, bakedDDSx)
+		return np.asarray(img).copy()
 
-	# Build final material with baked diffuse in t0 and cleared camo slot t4 so $detail won't double-apply
-	bakedMat = MaterialData()
-	bakedMat.cls = clone.cls
-	bakedMat.par = clone.par
-	bakedMat.diff = clone.diff
-	bakedMat.amb = clone.amb
-	bakedMat.emis = clone.emis
-	bakedMat.spec = clone.spec
-	for idx, tex in enumerate(slots):
-		if tex is None or idx == 4:
+	# Paint majority zone across the full atlas, then overlay secondary material_id zones on their UV islands
+	out = evalFull(zoneEntries[0][0])
+	for recipe, faces in zoneEntries[1:]:
+		if not faces:
 			continue
-		bakedMat.addTexSlot(f"t{idx}", f"{bakedTexName}*" if idx == 0 else tex)
-	bakedMat.setName(f"{clone.getName()}_{digest}")
-	return bakedMat
+		mask = _rasterizeUvMask(faces, uvs, w, h)
+		if not mask.any():
+			continue
+		if recipe is None:
+			out[mask, :3] = _LUT_OUT[np.rint(np.clip(baseLin[mask], 0.0, 1.0) * 4095.0).astype(np.int32)]
+			continue
+		camoName, scaleOffset, solidColor, colorMult = recipe
+		camoLin = getCamoLin(camoName)
+		if camoLin is None and solidColor is None:
+			out[mask, :3] = _LUT_OUT[np.rint(np.clip(baseLin[mask], 0.0, 1.0) * 4095.0).astype(np.int32)]
+			continue
+		aM = alpha[mask]
+		invA = (np.float32(1.0) - aM) * np.float32(colorMult)
+		if camoLin is not None:
+			ch, cw = camoLin.shape[:2]
+			su, sv, ou, ov = scaleOffset
+			ys, xs = np.nonzero(mask)
+			us = np.floor(((xs.astype(np.float32) / float(w) * su + ou) % 1.0) * cw).astype(np.int32) % cw
+			vs = np.floor(((ys.astype(np.float32) / float(h) * sv + ov) % 1.0) * ch).astype(np.int32) % ch
+			buf = camoLin[vs, us] * invA
+		else:
+			tintLin = np.power(np.clip(np.asarray(solidColor[:3], dtype=np.float32), 0.0, 1.0), 2.2)
+			buf = invA * tintLin
+		buf += aM
+		buf *= baseLin[mask]
+		np.clip(buf, 0.0, 1.0, out=buf)
+		buf *= np.float32(4095.0)
+		np.rint(buf, out=buf)
+		out[mask, :3] = _LUT_OUT[buf.astype(np.int32)]
+
+	bakedImg = Image.fromarray(out, "RGBA")
+	bakedDDSx = DDSx.fromDDS(bakedTexName, None, w, h, parentName="infantry_camo", image=bakedImg)
+	if not AssetCacher.getCachedAsset(DDSx, bakedTexName):
+		AssetCacher.cacheAsset(bakedDDSx)
+	bakeCache[bakedTexName] = (bakedTexName, bakedDDSx)
+	return bakedTexName, digest
+
+
+def _buildPartMaterials(
+	partModel: Model,
+	activeObjs: list,
+	tmpl: dict,
+	applyCamo: bool,
+	catalog: InfantryCatalog,
+	maxTexSize: int = 1024,
+) -> tuple[dict[str, str], list[MaterialData]]:
+	"""Apply template overrides and merge multi-material_id sheen_camo zones sharing one UV atlas into one material."""
+	matFaces: dict[str, list[tuple[int, int, int]]] = {}
+	for obj in activeObjs:
+		starts = sorted(obj.materials)
+		for k, s in enumerate(starts):
+			e = starts[k + 1] if k + 1 < len(starts) else obj.faceCount
+			if e > s:
+				matFaces.setdefault(obj.materials[s], []).extend(obj.faces[s:e])
+
+	texReplace = tmpl.get("animchar__objTexReplace:object")
+	texRepDict = texReplace if isinstance(texReplace, dict) else None
+
+	# Group opaque materials sharing the same (baseTex, normalTex) atlas
+	groups: dict[tuple, list[tuple[str, MaterialData, tuple | None]]] = {}
+	passthrough: list[tuple[str, MaterialData]] = []
+
+	for mat in (partModel.materials or ()):
+		origName = mat.getName()
+		if origName not in matFaces:
+			continue
+		clone = _cloneMaterial(mat, texRepDict)
+		params = clone.getParams()
+		isSpecial = ("glass" in clone.cls) or ("alpha_blend" in clone.cls) or ("atest" in clone.cls) or ("atest" in params and params["atest"] != "128")
+		if not applyCamo or isSpecial or clone.diffuse is None:
+			passthrough.append((origName, clone))
+			continue
+		baseName = MaterialData.getTexFileName(clone.diffuse)
+		normName = MaterialData.getTexFileName(clone.normal) if clone.normal else ""
+		recipe = _extractSheenRecipe(clone, tmpl)
+		groups.setdefault((baseName, normName), []).append((origName, clone, recipe))
+
+	matRename: dict[str, str] = {}
+	outMats: list[MaterialData] = []
+	for origName, clone in passthrough:
+		matRename[origName] = clone.getName()
+		outMats.append(clone)
+
+	for (baseName, normName), items in groups.items():
+		if not any(recipe is not None for _, _, recipe in items):
+			# Plain non-camo group: deduplicate identical (base, normal) materials
+			repClone = items[0][1]
+			for origName, _, _ in items:
+				matRename[origName] = repClone.getName()
+			outMats.append(repClone)
+			continue
+
+		# Merge faces by identical recipe (so identical m1/m2 zones don't duplicate work)
+		byRecipe: dict[tuple | None, list[tuple[int, int, int]]] = {}
+		for origName, _, recipe in items:
+			byRecipe.setdefault(recipe, []).extend(matFaces[origName])
+
+		repClone = next((c for _, c, r in items if r is not None), items[0][1])
+		baked = _bakeAtlasGroup(baseName, repClone, list(byRecipe.items()), partModel.uvs, catalog, maxTexSize)
+		if baked is None:
+			for origName, clone, _ in items:
+				matRename[origName] = clone.getName()
+				outMats.append(clone)
+			continue
+
+		bakedTexName, digest = baked
+		bakedMat = MaterialData()
+		bakedMat.cls = "dynamic_sheen_camo"
+		bakedMat.par = repClone.par
+		bakedMat.diff = repClone.diff
+		bakedMat.amb = repClone.amb
+		bakedMat.emis = repClone.emis
+		bakedMat.spec = repClone.spec
+		for idx, tex in enumerate(repClone.getTextureSlots()):
+			if tex is None or idx == 4:
+				continue
+			bakedMat.addTexSlot(f"t{idx}", f"{bakedTexName}*" if idx == 0 else tex)
+		# Strip _mN suffix from material name since this atlas covers all material_id zones on baseName
+		baseStem = re.sub(r"_tex_d$", "", baseName)
+		unifiedName = f"{baseStem}_{digest}"
+		bakedMat.setName(unifiedName)
+		for origName, _, _ in items:
+			matRename[origName] = unifiedName
+		outMats.append(bakedMat)
+
+	return matRename, outMats
 
 
 def resolveAttachParents(resolvedSlots: dict[str, dict]) -> tuple[dict[str, str], list[str]]:
@@ -863,8 +1154,10 @@ def assembleCharacter(
 	lod: int = 0,
 	applyCamo: bool = True,
 	preferHQ: bool = True,
+	maxTexSize: int = 1024,
+	progress=None,
 ) -> Model:
-	"""Assemble selected infantry wearable slots onto the base biped skeleton."""
+	"""Assemble selected infantry wearable and weapon slots onto the base biped skeleton."""
 	if catalog.baseSkeleton is None:
 		raise ValueError("No base skeleton found for infantry character assembly")
 
@@ -924,26 +1217,33 @@ def assembleCharacter(
 		if sk is None:
 			continue
 		nodes = sk.getNodes()
+		isWeapon = sl == "weapon"
 		pSlot = parentSlot.get(sl)
 		pWtmMap = posedWtmsByName[pSlot] if pSlot and pSlot in posedWtmsByName else baseWtmByName
 		pBaseMap = baseBoneByName[pSlot] if pSlot and pSlot in baseBoneByName else baseIdxByName
 		ov = resolvedSlots[sl].get("animchar_attach__overrideNodes:object") or {}
+		if isWeapon and "weapon" in baseWtmByName:
+			ov = {"weaponRoot": "weapon", "weapon": "weapon", **(ov if isinstance(ov, dict) else {})}
 
 		wtms: list[np.ndarray] = [None] * len(nodes)
 		remapped: set[int] = set()
 		nodeBaseIdx: dict[int, int] = {}
 
 		for n in nodes:
+			# Weapon skeletons store IK hand/finger reference nodes named Bip01*; don't remap them onto the body
+			if isWeapon and n.name.startswith("Bip01"):
+				continue
 			target = ov.get(n.name, n.name) if isinstance(ov, dict) else n.name
 			if target in pWtmMap:
 				wtms[n.idx] = pWtmMap[target].copy()
 				remapped.add(n.idx)
 			if target in pBaseMap:
 				nodeBaseIdx[n.idx] = pBaseMap[target]
-			elif n.name in baseIdxByName:
+			elif not isWeapon and n.name in baseIdxByName:
 				nodeBaseIdx[n.idx] = baseIdxByName[n.name]
 
 		# Recalc non-remapped branches from their remapped ancestors (node order is parent-before-child)
+		weaponFallback = baseIdxByName.get("weapon", 0) if isWeapon else 0
 		for n in nodes:
 			if n.idx not in remapped:
 				if n.parent is not None and wtms[n.parent.idx] is not None:
@@ -952,7 +1252,7 @@ def assembleCharacter(
 					wtms[n.idx] = np.asarray(n.wtm, dtype=np.float64)
 			if n.idx not in nodeBaseIdx:
 				anc = n.parent
-				mapped = 0
+				mapped = weaponFallback
 				while anc is not None:
 					if anc.idx in nodeBaseIdx:
 						mapped = nodeBaseIdx[anc.idx]
@@ -981,98 +1281,120 @@ def assembleCharacter(
 	assembled = Model(name, skeleton=baseSkel, exportName=name)
 	usedObjNames: set[str] = set()
 	addedMatNames: set[str] = set()
-	bakeCache: dict[str, tuple[str, DDSx]] = {}
+	totalSlots = len(order)
 
-	for sl in order:
+	for stepIdx, sl in enumerate(order, 1):
+		if progress is not None:
+			progress(stepIdx, totalSlots, sl)
 		stem = partStems[sl]
 		dm = catalog.dynModels[stem]
 		useLod = min(max(0, lod), max(0, dm.lodCount - 1))
-		partModel = dm.getModel(useLod)
+		pmKey = (stem, useLod)
+		partModel = catalog._partModelCache.get(pmKey)
+		if partModel is None:
+			partModel = dm.getModel(useLod)
+			catalog._partModelCache[pmKey] = partModel
 		if partModel.vertCnt == 0 or partModel.getFaceCount() == 0:
 			continue
 
+		isWeapon = sl == "weapon"
 		sk = catalog.skeletons.get(stem)
 		wtms = posedWtmsByIdx.get(sl)
 		boneToBase = baseBoneMapBySlot.get(sl, {})
-		deltas: list[np.ndarray] = []
+		deltaArr = None
 		if sk is not None and wtms is not None:
-			for n in sk.getNodes():
+			skNodes = sk.getNodes()
+			deltaArr = np.empty((len(skNodes), 3, 4), dtype=np.float64)
+			for n in skNodes:
 				orig = np.asarray(n.wtm, dtype=np.float64)
 				try:
-					deltas.append(wtms[n.idx] @ np.linalg.inv(orig))
+					deltaArr[n.idx] = (wtms[n.idx] @ np.linalg.inv(orig))[:3]
 				except np.linalg.LinAlgError:
-					deltas.append(np.eye(4, dtype=np.float64))
+					deltaArr[n.idx] = np.eye(3, 4, dtype=np.float64)
 
-		# Clone & apply template material overrides / dynamic_sheen_camo baking
-		matRename: dict[str, str] = {}
+		# Skip hidden weapon submeshes (WT hides spare mags like ammo_2/mag_full_mesh via 0.01 node scale)
+		activeObjs = []
+		for obj in partModel:
+			if isWeapon and not obj.skinned and sk is not None and wtms is not None:
+				pNode = sk.getNodeByName(obj.name)
+				if pNode is not None and np.linalg.norm(wtms[pNode.idx][:3, 0]) < 0.05:
+					continue
+			activeObjs.append(obj)
+		if not activeObjs:
+			continue
+
+		# Apply template overrides & composite multi-material_id sheen_camo zones onto one atlas per base texture
+		matRename, partNewMats = _buildPartMaterials(partModel, activeObjs, resolvedSlots[sl], applyCamo, catalog, maxTexSize=maxTexSize)
 		newMats: list[MaterialData] = []
-		for mat in (partModel.materials or ()):
-			origName = mat.getName()
-			updated = _applyMaterialOverrides(mat, resolvedSlots[sl], applyCamo, bakeCache)
+		for updated in partNewMats:
 			newName = updated.getName()
-			matRename[origName] = newName
 			if newName not in addedMatNames:
 				addedMatNames.add(newName)
 				newMats.append(updated)
 		if newMats:
 			assembled.appendMaterials(newMats)
 
-		# Transform vertices and remap skin links onto baseSkeleton
+		# Transform vertices and remap skin links onto baseSkeleton (vectorized)
 		vOfs = assembled.vertCnt
-		partVerts = [partModel.getVertex(i) for i in range(partModel.vertCnt)]
-		partUVs = [partModel.getUV(i) for i in range(partModel.vertCnt)]
-		newVerts = list(partVerts)
+		pts = np.asarray(partModel.vertices, dtype=np.float64).copy()
 		newSkin: dict[int, tuple[tuple[int, float], ...]] = {}
 
-		# Skinned vertices
-		for vi, links in partModel.skin.items():
-			if deltas:
-				px, py, pz = partVerts[vi]
-				ax = ay = az = 0.0
-				for bi, w in links:
-					d = deltas[bi] if 0 <= bi < len(deltas) else None
-					if d is not None:
-						ax += w * (d[0, 0] * px + d[0, 1] * py + d[0, 2] * pz + d[0, 3])
-						ay += w * (d[1, 0] * px + d[1, 1] * py + d[1, 2] * pz + d[1, 3])
-						az += w * (d[2, 0] * px + d[2, 1] * py + d[2, 2] * pz + d[2, 3])
-					else:
-						ax += w * px
-						ay += w * py
-						az += w * pz
-				newVerts[vi] = (ax, ay, az)
-			mergedLinks: dict[int, float] = {}
-			for bi, w in links:
-				baseIdx = boneToBase.get(bi, 0)
-				mergedLinks[baseIdx] = mergedLinks.get(baseIdx, 0.0) + w
-			newSkin[vOfs + vi] = tuple(mergedLinks.items())
+		if partModel.skin:
+			skinItems = list(partModel.skin.items())
+			skinVids = np.fromiter((vi for vi, _ in skinItems), dtype=np.int64, count=len(skinItems))
+			if deltaArr is not None:
+				nDeltas = len(deltaArr)
+				sPts = pts[skinVids]
+				sOut = np.zeros_like(sPts)
+				maxK = max(len(ls) for _, ls in skinItems)
+				for k in range(maxK):
+					bCol = np.fromiter((ls[k][0] if k < len(ls) else -1 for _, ls in skinItems), dtype=np.int64, count=len(skinItems))
+					wCol = np.fromiter((ls[k][1] if k < len(ls) else 0.0 for _, ls in skinItems), dtype=np.float64, count=len(skinItems))
+					valid = (bCol >= 0) & (bCol < nDeltas) & (wCol != 0.0)
+					if valid.any():
+						mk = deltaArr[bCol[valid]]
+						sOut[valid] += wCol[valid, None] * (np.einsum("nij,nj->ni", mk[:, :, :3], sPts[valid]) + mk[:, :, 3])
+					fallback = ~valid & (wCol != 0.0)
+					if fallback.any():
+						sOut[fallback] += wCol[fallback, None] * sPts[fallback]
+				pts[skinVids] = sOut
 
-		# Unskinned (rigid) objects inside a wearable part: bake posed node WTM and bind 1.0 to base bone
-		for obj in partModel:
-			if obj.skinned:
+			for vi, links in skinItems:
+				if len(links) == 1:
+					newSkin[vOfs + vi] = ((boneToBase.get(links[0][0], 0), links[0][1]),)
+				else:
+					mergedLinks: dict[int, float] = {}
+					for bi, w in links:
+						baseIdx = boneToBase.get(bi, 0)
+						mergedLinks[baseIdx] = mergedLinks.get(baseIdx, 0.0) + w
+					newSkin[vOfs + vi] = tuple(mergedLinks.items())
+
+		# Unskinned (rigid) objects inside a wearable/weapon part: bake posed node WTM and bind 1.0 to base bone
+		weaponBoneFallback = baseIdxByName.get("weapon", 0) if isWeapon else 0
+		for obj in activeObjs:
+			if obj.skinned or not obj.faces:
 				continue
 			pNode = sk.getNodeByName(obj.name) if sk is not None else None
 			pMat = wtms[pNode.idx] if (pNode is not None and wtms is not None) else None
-			baseIdx = boneToBase.get(pNode.idx, 0) if pNode is not None else 0
-			seenRigid: set[int] = set()
-			for face in obj.faces:
-				for vi in face:
-					if vi in seenRigid or vi in partModel.skin:
-						continue
-					seenRigid.add(vi)
-					if pMat is not None:
-						px, py, pz = partVerts[vi]
-						newVerts[vi] = (
-							pMat[0, 0] * px + pMat[0, 1] * py + pMat[0, 2] * pz + pMat[0, 3],
-							pMat[1, 0] * px + pMat[1, 1] * py + pMat[1, 2] * pz + pMat[1, 3],
-							pMat[2, 0] * px + pMat[2, 1] * py + pMat[2, 2] * pz + pMat[2, 3],
-						)
-					newSkin[vOfs + vi] = ((baseIdx, 1.0),)
+			baseIdx = boneToBase.get(pNode.idx, weaponBoneFallback) if pNode is not None else weaponBoneFallback
+			uniq = np.unique(np.asarray(obj.faces, dtype=np.int64))
+			if partModel.skin:
+				rigidIds = np.fromiter((int(vi) for vi in uniq.tolist() if int(vi) not in partModel.skin), dtype=np.int64)
+			else:
+				rigidIds = uniq
+			if rigidIds.size == 0:
+				continue
+			if pMat is not None:
+				pts[rigidIds] = pts[rigidIds] @ pMat[:3, :3].T + pMat[:3, 3]
+			link = ((baseIdx, 1.0),)
+			for vi in rigidIds.tolist():
+				newSkin[vOfs + vi] = link
 
-		assembled.appendVerts(newVerts, partUVs, scale=False)
+		assembled.appendVerts([tuple(p) for p in pts.tolist()], partModel.uvs, scale=False)
 		assembled.skin.update(newSkin)
 
-		for obj in partModel:
-			objName = obj.name
+		for obj in activeObjs:
+			objName = f"weapon_{obj.name}" if isWeapon else obj.name
 			if objName in usedObjNames:
 				objName = f"{sl}_{obj.name}"
 				k = 2
@@ -1087,6 +1409,317 @@ def assembleCharacter(
 				newObj.appendFace((face[0] + vOfs, face[1] + vOfs, face[2] + vOfs))
 
 	return assembled
+
+
+# Standard 16-bone GMod/Source ragdoll skeleton subset matching soldier_base_model_collision hulls
+INFANTRY_RAGDOLL_BONES = (
+	"Bip01 Pelvis",
+	"Bip01 Spine",
+	"Bip01 Spine1",
+	"Bip01 Head",
+	"Bip01 L Thigh",
+	"Bip01 L Calf",
+	"Bip01 L Foot",
+	"Bip01 R Thigh",
+	"Bip01 R Calf",
+	"Bip01 R Foot",
+	"Bip01 L UpperArm",
+	"Bip01 L Forearm",
+	"Bip01 L Hand",
+	"Bip01 R UpperArm",
+	"Bip01 R Forearm",
+	"Bip01 R Hand",
+)
+
+# Joint limits in rotation-free $upaxis Y SMD bone space (X=pitch/flex, Y=yaw/twist, Z=roll/abduct)
+_RAGDOLL_CONSTRAINTS = (
+	("Bip01 Spine", (-25, 35), (-30, 30), (-25, 25)),
+	("Bip01 Spine1", (-25, 35), (-30, 30), (-25, 25)),
+	("Bip01 Head", (-40, 40), (-60, 60), (-30, 30)),
+	("Bip01 L Thigh", (-95, 40), (-35, 35), (-15, 55)),
+	("Bip01 L Calf", (-10, 125), (-5, 5), (-5, 5)),
+	("Bip01 L Foot", (-35, 45), (-20, 20), (-20, 20)),
+	("Bip01 R Thigh", (-95, 40), (-35, 35), (-55, 15)),
+	("Bip01 R Calf", (-10, 125), (-5, 5), (-5, 5)),
+	("Bip01 R Foot", (-35, 45), (-20, 20), (-20, 20)),
+	("Bip01 L UpperArm", (-90, 90), (-75, 75), (-85, 85)),
+	("Bip01 L Forearm", (-120, 10), (-45, 45), (-10, 10)),
+	("Bip01 L Hand", (-45, 45), (-35, 35), (-25, 25)),
+	("Bip01 R UpperArm", (-90, 90), (-75, 75), (-85, 85)),
+	("Bip01 R Forearm", (-120, 10), (-45, 45), (-10, 10)),
+	("Bip01 R Hand", (-45, 45), (-35, 35), (-25, 25)),
+)
+
+
+def infantryKeepBones(skeleton: GeomNodeTree | None) -> set[str]:
+	"""Keep Bip01 humanoid bones (+ weapon mount), staying well within Source's 128-bone limit."""
+	if skeleton is None:
+		return set()
+	return {n.name for n in skeleton.getNodes() if n.name.startswith("Bip01") or n.name == "weapon"}
+
+
+def mergeInfantryObjectsForSource(model: Model) -> Model:
+	"""Merge slot submeshes into body (+ optional weapon) sorted by material to stay under StudioMDL's 32-bodypart cap."""
+	merged = Model(model.name, skeleton=model.skeleton, materials=model.materials, exportName=model.exportName)
+	merged.appendVerts(model.vertices, model.uvs, scale=False)
+	merged.skin.update(model.skin)
+
+	buckets: dict[str, dict[str, list[tuple[int, int, int]]]] = {}
+	for obj in model:
+		group = "weapon" if obj.name.startswith("weapon_") else "body"
+		matFaces = buckets.setdefault(group, {})
+		starts = sorted(obj.materials)
+		for k, start in enumerate(starts):
+			end = starts[k + 1] if k + 1 < len(starts) else obj.faceCount
+			if end > start:
+				matFaces.setdefault(obj.materials[start], []).extend(obj.faces[start:end])
+
+	for groupName in ("body", "weapon"):
+		matFaces = buckets.get(groupName)
+		if not matFaces:
+			continue
+		dst = merged.newObject(groupName, skinned=True)
+		for matName in sorted(matFaces):
+			dst.appendMaterial(matName, dst.faceCount)
+			for f in matFaces[matName]:
+				dst.appendFace(f)
+	return merged
+
+
+def buildInfantryRagdollCollision(baseCollision: CollisionGeom, baseSkeleton: GeomNodeTree) -> tuple[Model, list[str]]:
+	"""Build a per-bone weighted ragdoll collision Model and $collisionjoints QC lines from soldier_base_model_collision."""
+	rawCol = baseCollision.getModel(singleMesh=False)
+	ragdollSet = set(INFANTRY_RAGDOLL_BONES)
+
+	colMdl = Model(f"{baseCollision.name}_ragdoll", skeleton=baseSkeleton)
+	colObj = colMdl.newObject("ragdoll", skinned=True)
+	# StudioMDL $collisionjoints multiplies convex pieces across distinct SMD materials; use one material for all hulls
+	colObj.appendMaterial("phys", 0)
+	includedBones: set[str] = set()
+	vOfs = 0
+
+	for srcObj in rawCol:
+		if srcObj.name not in ragdollSet or srcObj.faceCount == 0:
+			continue
+		bone = baseSkeleton.getNodeByName(srcObj.name)
+		if bone is None:
+			continue
+		uniq, inv = np.unique(np.asarray(srcObj.faces, dtype=np.int64).reshape(-1), return_inverse=True)
+		verts = [rawCol.getVertex(int(i)) for i in uniq.tolist()]
+		colMdl.appendVerts(verts, [(0.0, 0.0)] * len(verts), scale=False)
+		link = ((bone.idx, 1.0),)
+		for j in range(len(verts)):
+			colMdl.skin[vOfs + j] = link
+		remapped = inv.reshape(-1, 3) + vOfs
+		for f in remapped.tolist():
+			colObj.appendFace((f[0], f[1], f[2]))
+		vOfs += len(verts)
+		includedBones.add(srcObj.name)
+
+	if not includedBones:
+		raise ValueError("No matching Bip01 collision hulls found for ragdoll")
+
+	lines = [
+		"$mass 85.0",
+		"$inertia 10.00",
+		"$damping 0.01",
+		"$rotdamping 1.50",
+		'$rootbone "Bip01 Pelvis"',
+	]
+	for boneName, limX, limY, limZ in _RAGDOLL_CONSTRAINTS:
+		if boneName not in includedBones:
+			continue
+		lines.append(f'$jointconstrain "{boneName}" x limit {limX[0]} {limX[1]} 0')
+		lines.append(f'$jointconstrain "{boneName}" y limit {limY[0]} {limY[1]} 0')
+		lines.append(f'$jointconstrain "{boneName}" z limit {limZ[0]} {limZ[1]} 0')
+	return colMdl, lines
+
+
+def buildInfantrySourceModel(
+	model: Model,
+	catalog: InfantryCatalog,
+	ragdoll: bool = True,
+	staticCollision: bool = False,
+	maxSmdVerts: int | None = None,
+) -> SourceModel:
+	"""Wrap an assembled infantry Model into a SourceModel ready for GMod/Source compilation."""
+	merged = mergeInfantryObjectsForSource(model)
+	keep = infantryKeepBones(merged.skeleton)
+	smdl = SourceModel(
+		merged.name,
+		merged,
+		collision=catalog.baseCollision if (staticCollision and not ragdoll) else None,
+		keepBones=keep or None,
+	)
+	smdl.surfaceProp = "flesh"
+	smdl.mostlyOpaque = any(
+		("glass" in m.cls) or ("alpha_blend" in m.cls) or ("atest" in m.getParams())
+		for m in (merged.materials or ())
+	)
+	if maxSmdVerts:
+		smdl.maxSmdVerts = maxSmdVerts
+	else:
+		# Keep total $body SMD count well under StudioMDL's 32-bodypart cap even at high-poly LOD 0 (body + weapon)
+		budget = max(1, 29 - sum(1 for _ in merged))
+		totalFaces = merged.getFaceCount()
+		if totalFaces * 3 > budget * 11000:
+			smdl.maxSmdVerts = ((totalFaces * 3) // budget) + 3
+	if ragdoll and catalog.baseCollision is not None and merged.skeleton is not None:
+		colMdl, ragLines = buildInfantryRagdollCollision(catalog.baseCollision, merged.skeleton)
+		smdl.collisionModel = colMdl
+		smdl.ragdollLines = ragLines
+	elif staticCollision and catalog.baseCollision is not None:
+		smdl.collisionNodeFilter = lambda names: {n for n in names if not n.startswith("dm_")}
+	return smdl
+
+
+def exportInfantryObj(
+	model: Model,
+	outputDir: str,
+	exportTexture: bool = True,
+	forceConvert: bool = False,
+) -> str:
+	"""Export an assembled infantry Model to {outputDir}/{model.name}/{model.name}.obj (+ .mtl + textures)."""
+	targetDir = path.join(outputDir, model.name)
+	makedirs(targetDir, exist_ok=True)
+	model.exportObj(targetDir, exportTexture=exportTexture, forceConvert=forceConvert)
+	return path.join(targetDir, f"{model.exportName}.obj")
+
+
+def validateInfantrySourceTools(
+	exportSMDs: bool = True,
+	compileMdl: bool = True,
+	exportTextures: bool = True,
+	exportToGame: bool = False,
+	compiler: str = "",
+	gameInfo: str = "",
+	vtfCmd: str = "",
+):
+	required = []
+	if exportSMDs and compileMdl:
+		required.append(("StudioMDL", compiler))
+	if (exportSMDs and compileMdl) or exportToGame:
+		required.append(("gameinfo.txt", gameInfo))
+	if exportTextures:
+		required.append(("VTFCmd", vtfCmd))
+	for label, fp in required:
+		if not fp or not path.isfile(fp):
+			raise ValueError(f"Set a valid {label} file in Settings before exporting. Current path: {fp!r}")
+
+
+def exportInfantrySource(
+	model: Model,
+	catalog: InfantryCatalog,
+	outputDir: str,
+	modelPath: str = "wt_infantry",
+	ragdoll: bool = True,
+	exportCollision: bool = True,
+	exportSMDs: bool = True,
+	compileMdl: bool = True,
+	exportTextures: bool = True,
+	exportToGame: bool = False,
+	dontReplaceTex: bool = False,
+	forceConvert: bool = False,
+	vtfFormat: str = VTF_FORMAT_DXT5,
+	compiler: str = "",
+	gameInfo: str = "",
+	vtfCmd: str = "",
+	maxSmdVerts: int | None = None,
+	statusCb=None,
+) -> dict[str, str | None]:
+	"""Export an assembled infantry Model to Source Engine QC/SMD/VMT/VTF and optionally compile to .mdl."""
+	validateInfantrySourceTools(exportSMDs, compileMdl, exportTextures, exportToGame, compiler, gameInfo, vtfCmd)
+
+	if statusCb:
+		statusCb("Exporting QC, SMD and VMT...")
+	smdl = buildInfantrySourceModel(
+		model,
+		catalog,
+		ragdoll=ragdoll and exportCollision,
+		staticCollision=(not ragdoll) and exportCollision,
+		maxSmdVerts=maxSmdVerts,
+	)
+	qc, texturePaths = smdl.export(outputDir, modelPath, exportCollision, exportSMDs)
+
+	modelOutDir = path.join(outputDir, smdl.name)
+	sourceExport = path.join(modelOutDir, "source_export")
+	makedirs(sourceExport, exist_ok=True)
+	gamePath = path.dirname(gameInfo) if gameInfo else ""
+	compiledMdl = None
+
+	if exportSMDs and compileMdl:
+		if statusCb:
+			statusCb("Compiling MDL with StudioMDL...")
+		proc = Popen([compiler, "-nop4", "-verbose", "-game", gamePath, str(qc)])
+		if proc.wait() != 0:
+			raise RuntimeError(f"StudioMDL compile failed ({smdl.name}): return code {proc.returncode}")
+		if exportToGame:
+			compiledMdl = path.join(gamePath, "models", modelPath, f"{smdl.name}.mdl")
+		else:
+			dstDir = path.join(sourceExport, "models", modelPath)
+			makedirs(dstDir, exist_ok=True)
+			for f in glob(path.join(gamePath, f"models/{modelPath}/{smdl.name}.*")):
+				shutil.move(f, path.join(dstDir, path.basename(f)))
+			compiledMdl = path.join(dstDir, f"{smdl.name}.mdl")
+
+	materialsPath = path.join(sourceExport, "materials")
+	if exportTextures and texturePaths is not None:
+		if statusCb:
+			statusCb("Exporting DDS textures...")
+		smdl.model.exportTextures(modelOutDir, texturePaths=texturePaths, forceConvert=forceConvert)
+
+		texDict = texturePaths.getDict()
+		jobs = []
+		for texName in texDict.keys():
+			texFile = path.join(modelOutDir, f"textures/{texName}.dds")
+			if not path.exists(texFile):
+				continue
+			tex = texturePaths.get(texName)
+			texOutPath = path.normpath(path.join(materialsPath, tex.texPath))
+			vtfFile = path.join(texOutPath, f"{texName}.vtf")
+			if dontReplaceTex and path.exists(vtfFile):
+				continue
+			makedirs(texOutPath, exist_ok=True)
+			if path.exists(vtfFile):
+				remove(vtfFile)
+			jobs.append((texName, texFile, texOutPath, vtfFile, tex.texType))
+
+		if jobs:
+			stop = Event()
+
+			def convertOne(job):
+				texName, texFile, texOutPath, vtfFile, texType = job
+				if stop.is_set():
+					return False
+				cmd = [
+					vtfCmd, "-file", path.normpath(texFile), "-output", texOutPath,
+					"-format", vtfFormat, "-alphaformat", vtfFormat,
+				]
+				if texType == TEXTURE_NORMAL:
+					cmd += ["-flag", "NORMAL"]
+				ret = Popen(cmd).wait()
+				if ret != 0 or not path.isfile(vtfFile):
+					stop.set()
+					raise RuntimeError(f"VTFCmd failed for {texName} (return code {ret})")
+				return True
+
+			done = 0
+			with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as pool:
+				futs = [pool.submit(convertOne, j) for j in jobs]
+				for fut in as_completed(futs):
+					fut.result()
+					done += 1
+					if statusCb:
+						statusCb(f"Converting textures to VTF ({done}/{len(jobs)})...")
+
+	if exportToGame and path.exists(materialsPath):
+		shutil.copytree(materialsPath, path.join(gamePath, "materials"), dirs_exist_ok=True)
+		shutil.rmtree(materialsPath)
+
+	if path.isdir(sourceExport) and not listdir(sourceExport):
+		rmdir(sourceExport)
+
+	return {"outDir": modelOutDir, "qc": qc, "mdl": compiledMdl, "sourceExport": sourceExport}
 
 
 _CATALOGS: dict[str, InfantryCatalog] = {}

@@ -4,7 +4,8 @@ from os import path, getcwd
 sys.path.append(path.dirname(path.dirname(path.abspath(__file__))))
 
 import util.log as log
-from struct import unpack
+import numpy as np
+from struct import unpack, iter_unpack
 from util.fileread import *
 from util.terminable import SafeRange, Terminable, FilePathable, SafeIter, SafeEnumerate
 from util.enums import *
@@ -576,7 +577,7 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 				36:(FLOAT_VERTEX(), PADDING(14), SHORT_UV(), PADDING(6))
 			  },
 			17:{
-				32:(NO_UV(), PADDING(8), SHORT_VERTEX(), PADDING(18)),
+				32:(PADDING(16), SHORT_VERTEX(), PADDING(6), SHORT_UV()),
 				36:(FLOAT_VERTEX(), PADDING(8), SHORT_UV(), PADDING(12))
 			  },
 			25:{
@@ -604,59 +605,139 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 			vStride = self.__gvData.getVertexStride()
 			vCnt = self.__gvData.getVertexCnt()
 
-			verts:list[list[float, float, float]] = [None] * vCnt
-			UVs:list[list[float, float]] = [None] * vCnt
-
 			parser = self.getParser(format, vStride)
 			# skinned vertex layouts: offset of the ubyte4 bone indices (ubyte4 weights follow); pos-first verts keep them at +16
 			skinOfs = self.SKIN_OFFSETS.get((format, vStride))
-			skin = [None] * vCnt if skinOfs is not None else None
 
 			if parser is None:
 				raise Exception(f"Unimplemented storage format {format}-{vStride}")
+
+			log.log(f"Processing {vCnt} vertices vFormat={format} vStride={vStride}")
+			self.__isShortPos = any(isinstance(p, self.SHORT_VERTEX) for p in parser)
+
+			if vCnt == 0:
+				self.__verts = []
+				self.__UVs = []
+				self.__skin = [] if skinOfs is not None else None
+				return
+
+			if self.shouldTerminate:
+				return
+
+			raw = file.read(vCnt * vStride)
+			buf = np.frombuffer(raw, dtype=np.uint8).reshape(vCnt, vStride)
+
+			vOfs = vKind = uvOfs = uvKind = None
+			ofs = 0
+			for parseClass in parser:
+				if isinstance(parseClass, self.PADDING):
+					ofs += parseClass.sz
+				elif isinstance(parseClass, self.SHORT_VERTEX):
+					vOfs, vKind = ofs, "short"
+					ofs += 6
+				elif isinstance(parseClass, self.FLOAT_VERTEX):
+					vOfs, vKind = ofs, "float"
+					ofs += 12
+				elif isinstance(parseClass, self.NO_UV):
+					uvOfs, uvKind = ofs, "none"
+				elif isinstance(parseClass, self.SHORT_UV):
+					uvOfs, uvKind = ofs, "short"
+					ofs += 4
+				elif isinstance(parseClass, self.FLOAT_UV):
+					uvOfs, uvKind = ofs, "float"
+					ofs += 8
+				elif isinstance(parseClass, self.HALFFLOAT_UV):
+					uvOfs, uvKind = ofs, "half"
+					ofs += 4
+
+			if vKind == "short":
+				vArr = np.ndarray((vCnt, 3), dtype="<i2", buffer=raw, offset=vOfs, strides=(vStride, 2)).astype(np.float64)
+				vArr /= 32768.0
 			else:
-				log.log(f"Processing {vCnt} vertices vFormat={format} vStride={vStride}")
+				vArr = np.ndarray((vCnt, 3), dtype="<f4", buffer=raw, offset=vOfs, strides=(vStride, 4)).astype(np.float64)
 
-				# one buffer can hold shaders with different channel orders: pos-first verts put short4 pos (w=0x7fff) before uv and skin
-				posFirstOfs = 0 if (format, vStride) == (15, 24) else (4 if (format, vStride) == (16, 28) else None)
-				self.__isShortPos = any(isinstance(p, self.SHORT_VERTEX) for p in parser)
+			if uvKind == "none":
+				uArr = None
+			elif uvKind == "short":
+				uvRaw = np.ndarray((vCnt, 2), dtype="<i2", buffer=raw, offset=uvOfs, strides=(vStride, 2)).astype(np.float64)
+				uArr = np.empty((vCnt, 2), dtype=np.float64)
+				uArr[:, 0] = uvRaw[:, 0] / 4096.0
+				uArr[:, 1] = 1.0 + (-uvRaw[:, 1] / 4096.0)
+			elif uvKind == "float":
+				uvRaw = np.ndarray((vCnt, 2), dtype="<f4", buffer=raw, offset=uvOfs, strides=(vStride, 4)).astype(np.float64)
+				uArr = np.empty((vCnt, 2), dtype=np.float64)
+				uArr[:, 0] = uvRaw[:, 0]
+				uArr[:, 1] = -uvRaw[:, 1]
+			else:
+				uvRaw = np.ndarray((vCnt, 2), dtype="<f2", buffer=raw, offset=uvOfs, strides=(vStride, 2)).astype(np.float64)
+				uArr = np.empty((vCnt, 2), dtype=np.float64)
+				uArr[:, 0] = uvRaw[:, 0]
+				uArr[:, 1] = -uvRaw[:, 1]
 
-				for i in SafeRange(self, vCnt):
-					if posFirstOfs is not None:
-						raw = file.read(vStride)
+			skinIdx = buf[:, skinOfs:skinOfs + 4] if skinOfs is not None else None
+			skinW = buf[:, skinOfs + 4:skinOfs + 8] if skinOfs is not None else None
 
-						if raw[posFirstOfs + 6:posFirstOfs + 8] == b"\xff\x7f":
-							x, y, z, u, v = unpack("<3h6x2h", raw[posFirstOfs:posFirstOfs + 16])
-							verts[i] = [x / 32768, y / 32768, z / 32768]
-							UVs[i] = (u / 4096, 1 + (-v / 4096))
-							skin[i] = self.__readSkin(raw, posFirstOfs + 16)
+			# one buffer can hold shaders with different channel orders; detect alternate short4-pos layouts via w=0x7fff
+			altMask = None
+			if (format, vStride) in ((15, 24), (16, 28)):
+				altPosOfs = 0 if format == 15 else 4
+				altUvOfs, altSkinOfs = altPosOfs + 12, altPosOfs + 16
+				altMask = (buf[:, altPosOfs + 6] == 0xff) & (buf[:, altPosOfs + 7] == 0x7f)
+			elif (format, vStride) == (17, 32):
+				# default is tank camo net (pos@+16, skin@+8, uv@+28); ships put pos@+12, skin@+4, uv@+24
+				altPosOfs, altUvOfs, altSkinOfs = 12, 24, 4
+				altMask = (
+					(buf[:, 18] == 0xff) & (buf[:, 19] == 0x7f)
+					& (buf[:, 8:12].sum(axis=1, dtype=np.uint16) == 255)
+					& ~((buf[:, 22] == 0xff) & (buf[:, 23] == 0x7f) & (buf[:, 12:16].sum(axis=1, dtype=np.uint16) == 255))
+				)
+			elif (format, vStride) == (5, 24):
+				# default is ship (uv@+0, pos@+4); tank camo nets & aircraft props put pos@+8, uv@+20
+				altPosOfs, altUvOfs, altSkinOfs = 8, 20, None
+				altMask = (
+					(buf[:, 14] == 0xff) & (buf[:, 15] == 0x7f)
+					& ~((buf[:, 10] == 0xff) & (buf[:, 11] == 0x7f))
+				)
 
-							continue
+			if altMask is not None and altMask.any():
+				altIdx = np.flatnonzero(altMask)
+				altPos = np.ndarray((vCnt, 3), dtype="<i2", buffer=raw, offset=altPosOfs, strides=(vStride, 2))[altIdx].astype(np.float64)
+				altPos /= 32768.0
+				vArr[altIdx] = altPos
+				altUv = np.ndarray((vCnt, 2), dtype="<i2", buffer=raw, offset=altUvOfs, strides=(vStride, 2))[altIdx].astype(np.float64)
+				uArr[altIdx, 0] = altUv[:, 0] / 4096.0
+				uArr[altIdx, 1] = 1.0 + (-altUv[:, 1] / 4096.0)
+				if altSkinOfs is not None:
+					skinIdx = skinIdx.copy()
+					skinW = skinW.copy()
+					skinIdx[altIdx] = buf[altIdx, altSkinOfs:altSkinOfs + 4]
+					skinW[altIdx] = buf[altIdx, altSkinOfs + 4:altSkinOfs + 8]
 
-						file.seek(-vStride, 1)
+			verts = vArr.tolist()
+			UVs = [(0, 0)] * vCnt if uArr is None else list(zip(uArr[:, 0].tolist(), uArr[:, 1].tolist()))
 
-					if skin is not None:
-						skin[i] = self.__readSkin(file.read(vStride), skinOfs)
-						file.seek(-vStride, 1)
-
-					for parseClass in SafeIter(self, parser):
-						parseClass:MatVData.VertexData.PARSECLASS
-
-						if isinstance(parseClass, MatVData.VertexData.PADDING):
-							parseClass.read(file)
-						elif isinstance(parseClass, MatVData.VertexData.VERTEX):
-							verts[i] = parseClass.read(file)
-						elif isinstance(parseClass, MatVData.VertexData.UV):
-							UVs[i] = parseClass.read(file)
+			if skinOfs is None:
+				skin = None
+			else:
+				valid = skinW.sum(axis=1, dtype=np.uint16) == 255
+				skin = [None] * vCnt
+				if valid.any():
+					inv255 = self._INV255
+					vIds = np.flatnonzero(valid)
+					for i, bi, bw in zip(vIds.tolist(), skinIdx[vIds].tolist(), skinW[vIds].tolist()):
+						skin[i] = tuple((bi[k], inv255[bw[k]]) for k in range(4) if bw[k])
 
 			self.__verts = verts
 			self.__UVs = UVs
 			self.__skin = skin
 
+		_INV255 = tuple(i / 255.0 for i in range(256))
+
 		SKIN_OFFSETS = {
 			(15, 24): 0,
 			(15, 32): 24,
 			(16, 28): 4,
+			(17, 32): 8,
 			(25, 24): 16,
 			(25, 28): 20,
 			(25, 32): 24,
@@ -701,7 +782,7 @@ class MatVData(Terminable, FilePathable): # stores material and vertex data :D
 
 				count = (sz // 6)  - sz % 6
 
-				faces = tuple(unpack("HHH", file.read(6)) for i in SafeRange(self, count))
+				faces = tuple(iter_unpack("<HHH", file.read(count * 6))) if count > 0 else ()
 
 			else:
 				log.log("Processing packed faces")

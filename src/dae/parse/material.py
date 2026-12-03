@@ -12,7 +12,7 @@ from util.decompression import zstdDecompress, oodleDecompress, zlibDecompress, 
 from util.enums import *
 from util.assetcacher import AssetCacher
 from struct import pack_into as packInto
-from struct import pack
+from struct import pack, unpack
 from ctypes import create_string_buffer
 from PIL import Image
 from PIL.ImageChops import invert
@@ -163,16 +163,44 @@ class DDSx(Packed):
 		return "ddsx"
 	
 	def __repr__(self):
-		if getattr(self, "_DDSx__rawDDS", None) is not None:
-			return f"<DDsX {self.name}: rawDDS {len(self.__rawDDS)}b>"
+		if getattr(self, "_DDSx__isRawDDS", False):
+			sz = len(self.__rawDDS) if self.__rawDDS is not None else 0
+			return f"<DDsX {self.name}: rawDDS {sz}b>"
 		return f"<DDsX {self.name}: {self.__header.getFormattedData()}>"
+
+	@staticmethod
+	def packUncompressedDDS(rgba) -> bytes:
+		import numpy as np
+		arr = np.asarray(rgba, dtype=np.uint8)
+		h, w = arr.shape[:2]
+		hdr = pack("<4s7I44x9I16x", b"DDS ", 124, 0x100F, h, w, w * 4, 0, 0, 32, 0x41, 0, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000, 0x1000)
+		return hdr + np.ascontiguousarray(arr[..., (2, 1, 0, 3)]).tobytes()
+
+	@staticmethod
+	def unpackUncompressedDDS(data:bytes):
+		if len(data) < 128 or data[:4] != b"DDS ":
+			return None
+		dwSize, _, h, w = unpack("<4I", data[4:20])
+		pfSize, _, fourcc, bpp, rM, gM, bM, aM = unpack("<2I4s5I", data[76:108])
+		if dwSize != 124 or pfSize != 32 or fourcc != b"\x00\x00\x00\x00" or bpp != 32 or w <= 0 or h <= 0:
+			return None
+		if (rM, gM, bM) != (0x00FF0000, 0x0000FF00, 0x000000FF) or aM not in (0xFF000000, 0):
+			return None
+		if len(data) < 128 + w * h * 4:
+			return None
+		import numpy as np
+		arr = np.frombuffer(data, dtype=np.uint8, count=w * h * 4, offset=128).reshape(h, w, 4)
+		if aM == 0xFF000000:
+			return Image.fromarray(np.ascontiguousarray(arr[..., (2, 1, 0, 3)]), "RGBA")
+		return Image.fromarray(np.ascontiguousarray(arr[..., (2, 1, 0)]), "RGB")
 
 	@classmethod
 	def fromDDS(cls, name:str, ddsBytes:bytes, width:int, height:int, parentName:str = "infantry", image = None):
 		obj = object.__new__(cls)
-		Packed.__init__(obj, f"{parentName}.dxp.bin", name, len(ddsBytes), 0)
+		Packed.__init__(obj, f"{parentName}.dxp.bin", name, len(ddsBytes) if ddsBytes is not None else width * height * 4, 0)
 		obj._setName(name.split('*')[0].split('$')[0])
 		obj.__singleFile = False
+		obj.__isRawDDS = True
 		obj.__rawDDS = ddsBytes
 		obj.pilImage = image
 		obj.__pixelCnt = max(1, int(width)) * max(1, int(height))
@@ -231,7 +259,7 @@ class DDSx(Packed):
 
 	
 	def getPixelCnt(self):
-		if getattr(self, "_DDSx__rawDDS", None) is not None:
+		if getattr(self, "_DDSx__isRawDDS", False):
 			return self.__pixelCnt
 		return self.__header.w * self.__header.h
 	
@@ -261,7 +289,9 @@ class DDSx(Packed):
 		self._save(output, self.__header.getBin() + self.getBin().read())
 
 	def getDDS(self):
-		if getattr(self, "_DDSx__rawDDS", None) is not None:
+		if getattr(self, "_DDSx__isRawDDS", False):
+			if self.__rawDDS is None and self.pilImage is not None:
+				self.__rawDDS = self.packUncompressedDDS(self.pilImage.convert("RGBA"))
 			return self.__rawDDS
 
 		log.log(f"Converting {self.name} to DDS")
@@ -792,7 +822,7 @@ class MaterialData(Terminable):
 			texType = None
 		
 		if texType is not None or forceConvert:
-			img = Image.open(BytesIO(data))
+			img = DDSx.unpackUncompressedDDS(data) or Image.open(BytesIO(data))
 
 			if texType is not None and texType != TEXTURE_GENERIC:
 				hasAlpha = "A" in img.getbands()
@@ -1017,10 +1047,15 @@ class MaterialData(Terminable):
 		if mask is not None and not MaterialData.getTexFileName(mask).endswith("_n") and "cubemap" not in mask:
 			texturePaths.append(mask, TEXTURE_GENERIC, vmt, "detail")
 
-			vmt.append("$detailblendmode 4")
+			if alphaTest:
+				# mode 4 overwrites baseColor.a with detailColor.a, breaking $alphatest; mode 2 blends detail RGB while keeping cutout alpha
+				vmt.append("$detailblendmode 2")
+				vmt.append("$detailblendfactor 0.85")
+			else:
+				vmt.append("$detailblendmode 4")
 			vmt.append(f"$detailscale \"[{getScale(f'{tileParam}_tile_u')} {getScale(f'{tileParam}_tile_v')}]\"") # unquoted, KeyValues splits it at the space
 
-			if self.isLayered():
+			if self.isLayered() and not alphaTest:
 				vmt.append("$detailblendfactor 0.5")
 
 			gamma = params.get(f"{tileParam}_gamma_end")

@@ -1,5 +1,6 @@
 
 from functools import partial
+import re
 import sys
 from os import path
 from traceback import format_exc
@@ -7,12 +8,86 @@ from traceback import format_exc
 sys.path.append(path.dirname(path.dirname(path.abspath(__file__))))
 
 import util.log as log
-from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QComboBox, \
-	QTableWidget, QTableWidgetItem, QFileDialog, QMessageBox, QHeaderView, QApplication, QAbstractItemView
+from PyQt5.QtCore import QEventLoop, Qt, pyqtSignal
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QLineEdit, QPushButton, QComboBox, \
+	QTableWidget, QTableWidgetItem, QFileDialog, QMessageBox, QHeaderView, QApplication, QAbstractItemView, \
+	QDialog, QDialogButtonBox
+from util.enums import SETTINGS_DONT_EXPORT_EXISTING_TEXTURES, SETTINGS_EXPORT_GAMEINFO, SETTINGS_EXPORT_SMD, \
+	SETTINGS_FORCE_DDS_CONVERSION, SETTINGS_GAMEINFO_PATH, SETTINGS_NO_MDL, SETTINGS_NO_TEX_EXPORT, \
+	SETTINGS_OUTPUT_FOLDER, SETTINGS_STUDIOMDL_PATH, SETTINGS_VTFCMD_PATH, SETTINGS_VTF_FORMAT, \
+	VTF_FORMAT_DXT5, VTF_FORMAT_RGBA8888
 from util.i18n import tr
+from util.misc import LIB_FOLDER
+from util.settings import SETTINGS
 from gui.previewDialog import PreviewDialog, buildMeshParts
-from util.infantry import SLOT_LABELS, SLOT_ORDER, assembleCharacter, clearCatalogs, detectInfantryRoot, getCatalog
+from util.infantry import SLOT_LABELS, SLOT_ORDER, assembleCharacter, clearCatalogs, detectInfantryRoot, \
+	exportInfantryObj, exportInfantrySource, getCatalog, validateInfantrySourceTools
+
+VTFCMD_PATH = path.join(LIB_FOLDER, "VTFcmd.exe")
+
+
+class InfantryExportDialog(QDialog):
+	def __init__(self, parent, hasCollision:bool):
+		super().__init__(parent)
+		self.setWindowTitle(tr("Export infantry assembly"))
+
+		layout = QVBoxLayout(self)
+		form = QFormLayout()
+
+		self.formatCombo = QComboBox()
+		self.formatCombo.addItem(tr("Source Engine (SMD / QC / MDL)"), "source")
+		self.formatCombo.addItem(tr("Wavefront OBJ (.obj / .mtl)"), "obj")
+		form.addRow(tr("Format"), self.formatCombo)
+
+		self.lodCombo = QComboBox()
+		self.lodCombo.addItem(tr("LOD 0 (High detail)"), 0)
+		self.lodCombo.addItem(tr("LOD 1 (Recommended for Source / GMod)"), 1)
+		self.lodCombo.addItem(tr("LOD 2 (Low poly)"), 2)
+		self.lodCombo.setCurrentIndex(1)
+		form.addRow(tr("Detail level (LOD)"), self.lodCombo)
+
+		self.modelPathEdit = QLineEdit("wt_infantry")
+		form.addRow(tr("Source model folder"), self.modelPathEdit)
+
+		self.collisionCombo = QComboBox()
+		if hasCollision:
+			self.collisionCombo.addItem(tr("Ragdoll physics ($collisionjoints)"), "ragdoll")
+			self.collisionCombo.addItem(tr("Static hull ($collisionmodel)"), "static")
+		self.collisionCombo.addItem(tr("None"), "none")
+		form.addRow(tr("Collision"), self.collisionCombo)
+
+		self.vtfFormatCombo = QComboBox()
+		self.vtfFormatCombo.addItem("DXT5", VTF_FORMAT_DXT5)
+		self.vtfFormatCombo.addItem("RGBA8888", VTF_FORMAT_RGBA8888)
+		curVtf = SETTINGS.getValue(SETTINGS_VTF_FORMAT) or VTF_FORMAT_DXT5
+		vtfIdx = self.vtfFormatCombo.findData(curVtf)
+		self.vtfFormatCombo.setCurrentIndex(vtfIdx if vtfIdx >= 0 else 0)
+		form.addRow(tr("VTF texture format"), self.vtfFormatCombo)
+
+		layout.addLayout(form)
+
+		buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+		buttons.accepted.connect(self.accept)
+		buttons.rejected.connect(self.reject)
+		layout.addWidget(buttons)
+
+		self.formatCombo.currentIndexChanged.connect(self._onFormatChanged)
+		self._onFormatChanged()
+
+	def _onFormatChanged(self):
+		isSource = self.formatCombo.currentData() == "source"
+		self.lodCombo.setCurrentIndex(1 if isSource else 0)
+		for w in (self.modelPathEdit, self.collisionCombo, self.vtfFormatCombo):
+			w.setEnabled(isSource)
+
+	def values(self) -> dict:
+		return {
+			"format": self.formatCombo.currentData(),
+			"lod": self.lodCombo.currentData(),
+			"modelPath": self.modelPathEdit.text().strip().strip("/\\") or "wt_infantry",
+			"collision": self.collisionCombo.currentData(),
+			"vtfFormat": self.vtfFormatCombo.currentData(),
+		}
 
 
 class InfantryTab(QWidget):
@@ -43,12 +118,14 @@ class InfantryTab(QWidget):
 		self.variantCombo = QComboBox()
 		self.previewButton = QPushButton(tr("Preview assembly"))
 		self.previewButton.setProperty("primary", True)
+		self.exportButton = QPushButton(tr("Export assembly..."))
 
 		presetRow.addWidget(QLabel(tr("Preset")))
 		presetRow.addWidget(self.presetCombo, 1)
 		presetRow.addWidget(QLabel(tr("Variant")))
 		presetRow.addWidget(self.variantCombo, 1)
 		presetRow.addWidget(self.previewButton)
+		presetRow.addWidget(self.exportButton)
 		layout.addLayout(presetRow)
 
 		self.slotTable = QTableWidget(0, 2)
@@ -68,10 +145,12 @@ class InfantryTab(QWidget):
 		self.presetCombo.currentIndexChanged.connect(self.fillSlots)
 		self.variantCombo.currentIndexChanged.connect(self.fillSlots)
 		self.previewButton.clicked.connect(self.preview)
+		self.exportButton.clicked.connect(self.exportAssembly)
 
 		self.presetCombo.setEnabled(False)
 		self.variantCombo.setEnabled(False)
 		self.previewButton.setEnabled(False)
+		self.exportButton.setEnabled(False)
 
 		self.loaded.connect(self.catalogLoaded)
 
@@ -82,6 +161,7 @@ class InfantryTab(QWidget):
 			w.setEnabled(not busy)
 
 		self.previewButton.setEnabled(not busy and self.catalog is not None)
+		self.exportButton.setEnabled(not busy and self.catalog is not None)
 
 		if status is not None:
 			self.statusLabel.setText(status)
@@ -104,6 +184,7 @@ class InfantryTab(QWidget):
 		self.presetCombo.setEnabled(False)
 		self.variantCombo.setEnabled(False)
 		self.previewButton.setEnabled(False)
+		self.exportButton.setEnabled(False)
 
 	def browse(self):
 		if self.mainWindow is None:
@@ -154,6 +235,7 @@ class InfantryTab(QWidget):
 		self.presetCombo.blockSignals(False)
 		self.presetCombo.setEnabled(True)
 		self.previewButton.setEnabled(True)
+		self.exportButton.setEnabled(True)
 
 		self.fillSlots()
 
@@ -187,7 +269,7 @@ class InfantryTab(QWidget):
 		self.slotTable.setRowCount(len(slots))
 
 		for row, slot in enumerate(slots):
-			item = QTableWidgetItem(SLOT_LABELS.get(slot, slot))
+			item = QTableWidgetItem(tr(SLOT_LABELS.get(slot, slot)))
 			item.setData(Qt.UserRole, slot)
 			self.slotTable.setItem(row, 0, item)
 
@@ -218,6 +300,18 @@ class InfantryTab(QWidget):
 
 		return slots
 
+	def _assemblyName(self, preset) -> str:
+		variant = self.variantCombo.currentText()
+		base = f"{preset.id}_{variant}" if variant and variant != "default" else preset.id
+		return re.sub(r"[^A-Za-z0-9_.-]+", "_", base).strip("_") or "infantry_soldier"
+
+	def _updateStatus(self, msg:str):
+		self.statusLabel.setText(msg)
+		QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+
+	def _onAssembleProgress(self, step:int, total:int, slot:str):
+		self._updateStatus(tr("Assembling ({step}/{total}): {part}...", step = step, total = total, part = tr(SLOT_LABELS.get(slot, slot))))
+
 	def preview(self):
 		preset = self.currentPreset()
 
@@ -232,11 +326,17 @@ class InfantryTab(QWidget):
 			return
 
 		self.setBusy(True, tr("Assembling soldier..."))
-		QApplication.processEvents() # repaint the status label before the freeze
+		QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
 
-		# shortcut: assembled on the UI thread (~40 s freeze); a QThreadPool worker crashed natively in testing
 		try:
-			parts = buildMeshParts(assembleCharacter(self.catalog, slots, name = preset.id))
+			model = assembleCharacter(
+				self.catalog,
+				slots,
+				name = self._assemblyName(preset),
+				progress = self._onAssembleProgress,
+			)
+			self._updateStatus(tr("Building 3D preview..."))
+			parts = buildMeshParts(model)
 		except Exception as e:
 			print(format_exc())
 
@@ -252,3 +352,100 @@ class InfantryTab(QWidget):
 			return
 
 		PreviewDialog(self.mainWindow, tr("Previewing {file}", file = preset.id), parts).show()
+
+	def exportAssembly(self):
+		preset = self.currentPreset()
+
+		if preset is None or self.catalog is None or self.mainWindow is None:
+			return
+
+		slots = self.currentSlots()
+
+		if not slots:
+			QMessageBox.warning(self, tr("Export infantry assembly"), tr("No infantry parts selected"))
+			return
+
+		dlg = InfantryExportDialog(self, hasCollision = self.catalog.baseCollision is not None)
+		if dlg.exec_() != QDialog.Accepted:
+			return
+		opts = dlg.values()
+
+		exportTex = not SETTINGS.getValue(SETTINGS_NO_TEX_EXPORT)
+		forceConvert = bool(SETTINGS.getValue(SETTINGS_FORCE_DDS_CONVERSION))
+		exportSMDs = bool(SETTINGS.getValue(SETTINGS_EXPORT_SMD))
+		compileMdl = not bool(SETTINGS.getValue(SETTINGS_NO_MDL))
+		exportToGame = bool(SETTINGS.getValue(SETTINGS_EXPORT_GAMEINFO))
+		compiler = SETTINGS.getValue(SETTINGS_STUDIOMDL_PATH)
+		gameInfo = SETTINGS.getValue(SETTINGS_GAMEINFO_PATH)
+		vtfCmd = SETTINGS.getValue(SETTINGS_VTFCMD_PATH) or VTFCMD_PATH
+
+		if opts["format"] == "source":
+			SETTINGS.setValue(SETTINGS_VTF_FORMAT, opts["vtfFormat"])
+			try:
+				validateInfantrySourceTools(exportSMDs, compileMdl, exportTex, exportToGame, compiler, gameInfo, vtfCmd)
+			except ValueError as e:
+				QMessageBox.warning(self, tr("Export infantry assembly"), str(e))
+				return
+
+		if SETTINGS.getValue(SETTINGS_OUTPUT_FOLDER):
+			outDir = path.abspath("output")
+		else:
+			outDir = QFileDialog.getExistingDirectory(self, tr("Save to"), "")
+			if not outDir:
+				return
+
+		name = self._assemblyName(preset)
+		self.setBusy(True, tr("Assembling soldier..."))
+		QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+
+		try:
+			model = assembleCharacter(
+				self.catalog,
+				slots,
+				name = name,
+				lod = opts["lod"],
+				progress = self._onAssembleProgress,
+			)
+
+			if opts["format"] == "obj":
+				self._updateStatus(tr("Exporting OBJ and textures..."))
+				outFile = exportInfantryObj(model, outDir, exportTexture = exportTex, forceConvert = forceConvert)
+				summary = tr("Exported OBJ to:\n{path}", path = outFile)
+			else:
+				colMode = opts["collision"]
+
+				def onSourceStatus(msg:str):
+					if msg.startswith("Converting textures to VTF"):
+						self._updateStatus(msg.replace("Converting textures to VTF", tr("Converting textures to VTF"), 1))
+					else:
+						self._updateStatus(tr(msg))
+
+				res = exportInfantrySource(
+					model,
+					self.catalog,
+					outDir,
+					modelPath = opts["modelPath"],
+					ragdoll = colMode == "ragdoll",
+					exportCollision = colMode != "none",
+					exportSMDs = exportSMDs,
+					compileMdl = compileMdl,
+					exportTextures = exportTex,
+					exportToGame = exportToGame,
+					dontReplaceTex = bool(SETTINGS.getValue(SETTINGS_DONT_EXPORT_EXISTING_TEXTURES)),
+					forceConvert = forceConvert,
+					vtfFormat = opts["vtfFormat"],
+					compiler = compiler,
+					gameInfo = gameInfo,
+					vtfCmd = vtfCmd,
+					statusCb = onSourceStatus,
+				)
+				target = res["mdl"] or res["qc"] or res["outDir"]
+				summary = tr("Exported Source model to:\n{path}", path = target)
+		except Exception as e:
+			print(format_exc())
+			QMessageBox.warning(self, tr("Export infantry assembly"), str(e))
+			return
+		finally:
+			self.setBusy(False, tr("Ready"))
+
+		QMessageBox.information(self, tr("Export infantry assembly"), summary)

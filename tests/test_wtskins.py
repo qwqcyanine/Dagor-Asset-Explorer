@@ -10,7 +10,7 @@ from io import BytesIO
 import zipfile
 from PIL import Image
 from parse.material import MaterialData, TexturePathDict
-from util.wtskins import SkinArchive, builtinSkins, importSkins, replacements
+from util.wtskins import SkinArchive, _loadBuiltinTarget, builtinSkins, importSkins, replacements
 
 
 class SkinTests(unittest.TestCase):
@@ -347,6 +347,88 @@ class SkinTests(unittest.TestCase):
             dialog.skins.addAllBuiltinSkins()
             self.assertEqual(dialog.options()['skins'], ['wt:cn_ztz_99a#digital', 'wt:cn_ztz_99a#winter'])
             dialog.close()
+
+    def test_load_builtin_target_uses_sharded_dldata_url(self):
+        buf = BytesIO()
+        Image.new('RGBA', (4, 4), (1, 2, 3, 4)).save(buf, format='DDS')
+        h = 'fqisrcbgdep4wfthwhglutfdx5ncavvv-dnd5q'
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            resp = unittest.mock.Mock(content=b'FAKE_DDSX')
+            with patch('requests.get', return_value=resp) as get_mock, \
+                 patch('util.wtskins.DDSx') as ddsx_cls:
+                ddsx_cls.return_value.getDDS.return_value = buf.getvalue()
+                out = _loadBuiltinTarget(root, f'dldata:{h}', 't_80bvm_body_c')
+            get_mock.assert_called_once_with(
+                'https://dldata-aws.warthunder.com/production/fq/isrcbgdep4wfthwhglutfdx5ncavvv-dnd5q.ddsx',
+                timeout=30,
+            )
+            resp.raise_for_status.assert_called_once_with()
+            cached = root / 'cache/content/fq/isrcbgdep4wfthwhglutfdx5ncavvv-dnd5q.ddsx'
+            self.assertEqual(cached.read_bytes(), b'FAKE_DDSX')
+            self.assertEqual(out, buf.getvalue())
+
+    def test_replace_tex_accepts_param_field_as_direct_replacement(self):
+        from parse.material import DDSx
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            p = root / 'unpk.zip'
+            c_buf = BytesIO()
+            Image.new('RGBA', (4, 4), (200, 210, 220, 0)).save(c_buf, format='DDS')
+            n_buf = BytesIO()
+            Image.new('RGBA', (4, 4), (10, 128, 0, 140)).save(n_buf, format='DDS')
+            blk = (
+                'name:t="user"\n'
+                'replace_tex{\n'
+                '  from:t="tank_body_c*"\n'
+                '  to:t="body.dds"\n'
+                '  param:t="camo_skin_tex"\n'
+                '}\n'
+                'replace_tex{\n'
+                '  from:t="tank_body_n*"\n'
+                '  to:t="body_n.dds"\n'
+                '  param:t="camo_skin_tex"\n'
+                '}\n'
+            )
+            with zipfile.ZipFile(p, 'w') as z:
+                z.writestr('Skin/tank.blk', blk)
+                z.writestr('Skin/body.dds', c_buf.getvalue())
+                z.writestr('Skin/body_n.dds', n_buf.getvalue())
+
+            skin = SkinArchive(p, 'tank')
+            self.assertEqual(skin.rules, [('tank_body_c*', 'Skin/body.dds'), ('tank_body_n*', 'Skin/body_n.dds')])
+
+            # Verify fast uncompressed BGRA32 DDS unpack matches PIL
+            unpacked = DDSx.unpackUncompressedDDS(c_buf.getvalue())
+            self.assertIsNotNone(unpacked)
+            self.assertEqual(unpacked.getpixel((0, 0)), (200, 210, 220, 0))
+
+            qc = root / 'tank.qc'
+            qc.write_text('$cdmaterials "models/test/tank"\n')
+            mat = MaterialData()
+            mat.cls, mat.par = 'dynamic_masked_tank', ''
+            mat.addTexSlot('t0', 'tank_body_c*')
+            mat.addTexSlot('t1', 'camo_green*')
+            mat.addTexSlot('t2', 'tank_body_n*')
+            paths = TexturePathDict('test')
+            converted = []
+
+            def convert(args, **kw):
+                fp = Path(args[args.index('-file') + 1])
+                with Image.open(fp) as img:
+                    converted.append((('-flag' in args), img.convert('RGBA').getpixel((0, 0))))
+                fp.with_suffix('.vtf').write_bytes(b'vtf')
+
+            with patch('util.wtskins.subprocess.run', side_effect=convert):
+                report = importSkins(qc, [mat], paths, [p], 'converter', 'tank')
+
+            self.assertEqual(len(report[0]['materials']), 1)
+            # replace_tex diffuse with alpha=0 must NOT be skipped as empty camo_skin_tex;
+            # convertTex flips masked alpha 0 -> 255 (100% painted)
+            self.assertIn((False, (200, 210, 220, 255)), converted)
+            self.assertEqual(sum(1 for is_norm, _ in converted if is_norm), 1)
+            vmt = next((root / 'source_export').rglob('*.vmt')).read_text()
+            self.assertIn('$detail ', vmt)
 
 
 if __name__ == '__main__':

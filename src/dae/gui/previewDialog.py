@@ -65,6 +65,8 @@ def buildMeshParts(model:Model, loadTextures:bool = True):
 	materials = {m.getName(): m for m in (model.materials or ())}
 	skeleton = model.skeleton
 	groups:dict[str, list[int, list]] = {}
+	allVerts = np.asarray(model.vertices, dtype = np.float32) if model.vertCnt else None
+	allUVs = np.asarray(model.uvs, dtype = np.float32)[:, :2] if model.vertCnt else None
 
 	for obj in model:
 		obj:Model.Object
@@ -80,15 +82,20 @@ def buildMeshParts(model:Model, loadTextures:bool = True):
 
 			ids = np.asarray(faces, dtype = np.int64).reshape(-1)
 			uniq, inv = np.unique(ids, return_inverse = True)
-			verts = np.array([model.getVertex(int(i), parentBone = parentNode) for i in uniq], dtype = np.float32)
+			if parentNode is None:
+				verts = allVerts[uniq].copy()
+			else:
+				m = np.asarray(parentNode.wtm, dtype = np.float32)
+				verts = allVerts[uniq] @ m[:3, :3].T + m[:3, 3]
 			verts[:, 2] *= -1 # same handedness flip as OBJ export
-			uvs = np.array([model.getUV(int(i))[:2] for i in uniq], dtype = np.float32)
+			uvs = allUVs[uniq]
 
 			group = groups.setdefault(obj.materials[start], [[], []])
 			group[0].append(verts[inv])
 			group[1].append(uvs[inv])
 
 	parts = []
+	texCache:dict[str, Image.Image] = {}
 
 	for matName, (verts, uvs) in groups.items():
 		mat = materials.get(matName)
@@ -96,7 +103,11 @@ def buildMeshParts(model:Model, loadTextures:bool = True):
 		uvScale = (1, 1)
 
 		if mat is not None and loadTextures:
-			image = loadDiffuse(mat)
+			texKey = MaterialData.getTexFileName(mat.diffuse) if mat.diffuse else None
+			if texKey is not None:
+				if texKey not in texCache:
+					texCache[texKey] = loadDiffuse(mat)
+				image = texCache[texKey]
 
 			if mat.detail1IsDiffuse():
 				params = mat.getParams()

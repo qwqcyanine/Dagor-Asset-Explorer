@@ -8,6 +8,7 @@ from util.classproperty import classproperty
 
 
 import util.log as log
+import numpy as np
 from io import BytesIO
 from util.fileread import *
 from util.enums import *
@@ -310,7 +311,7 @@ class SMD(Terminable):
 			return "\n".join((
 				self.material,
 				*(
-					f"{boneIdx} {self.formatTuple(self.verts[i])} {self.formatTuple(self.normals[i])} {self.formatTuple(self.UVs[i])}{self.formatLinks(i)}"
+					f"{self.links[i][0][0] if self.links and self.links[i] else boneIdx} {self.formatTuple(self.verts[i])} {self.formatTuple(self.normals[i])} {self.formatTuple(self.UVs[i])}{self.formatLinks(i)}"
 					for i in range(3)
 				)
 			))
@@ -369,7 +370,8 @@ class SMD(Terminable):
 	def getString(self):
 		return "\n".join((
 			"triangles",
-			"\n".join(t.getString(self.__boneIdx, self.__weight) for t in SafeIter(self, self.__triangles))
+			"\n".join(t.getString(self.__boneIdx, self.__weight) for t in SafeIter(self, self.__triangles)),
+			"end",
 		))
 
 class SourceModel(Terminable):
@@ -378,6 +380,11 @@ class SourceModel(Terminable):
 		self.__keepBones = keepBones # reduce the skeleton to these bones (+ ancestors), other meshes follow their nearest kept ancestor
 		self.__boneMap = None
 		self.collisionNodeFilter = None # callable(node names) -> names to keep in the collision model
+		self.collisionModel:Model = None # optional pre-built collision Model (e.g. skinned ragdoll hulls)
+		self.ragdollLines:list[str] = None # optional $collisionjoints body lines
+		self.surfaceProp:str = None # optional $surfaceprop override
+		self.mostlyOpaque:bool = False
+		self.maxSmdVerts:int = None
 		self.massCenter:tuple[float, float, float] = None # optional Source-space $masscenter override (x, y, z)
 		self.sequences:dict[str, str] = {} # extra $sequence name -> SMD "nodes ... skeleton ... end" text (30 fps)
 		self.__model:Model = model
@@ -401,7 +408,7 @@ class SourceModel(Terminable):
 			"$upaxis Y",
 			"$origin 0 0 0 -90",
 			# "$scale -1",
-			"$opaque",
+			"$mostlyopaque" if self.mostlyOpaque else "$opaque",
 			f'$modelname "{customPath}/{self.name}.mdl"'
 		]
 		
@@ -438,8 +445,16 @@ class SourceModel(Terminable):
 				lines.append(f'$sequence "{seqName}" "anims/{seqName}.smd" fps 30')
 
 
-		if self.__collision is not None:
-			colName = self.__collisionSmdName or self.__collision.name
+		if self.collisionModel is not None and self.ragdollLines is not None:
+			colName = self.__collisionSmdName or self.collisionModel.name
+			lines.append(f'$collisionjoints "{colName}.smd"')
+			lines.append("{")
+			for line in self.ragdollLines:
+				lines.append(f"\t{line}")
+			lines.append("}")
+			surfaceProp = self.surfaceProp or (self.__collision.getSurfaceProp() if self.__collision is not None else "flesh")
+		elif self.__collision is not None or self.collisionModel is not None:
+			colName = self.__collisionSmdName or (self.collisionModel.name if self.collisionModel is not None else self.__collision.name)
 			lines.append(f'$collisionmodel "{colName}.smd"')
 			lines.append("{")
 			lines.append("\t$automass")
@@ -448,10 +463,10 @@ class SourceModel(Terminable):
 				lines.append(f"\t$masscenter {self.massCenter[0]:.2f} {self.massCenter[1]:.2f} {self.massCenter[2]:.2f}")
 			lines.append("}")
 
-			surfaceProp = self.__collision.getSurfaceProp()
+			surfaceProp = self.surfaceProp or (self.__collision.getSurfaceProp() if self.__collision is not None else "default")
 		else:
 			log.log("No collision model found", LOG_WARN)
-			surfaceProp = "default"
+			surfaceProp = self.surfaceProp or "default"
 		
 		lines.append(f'$surfaceprop "{surfaceProp}"')
 		lines.append("\n".join(lodLines))
@@ -485,7 +500,7 @@ class SourceModel(Terminable):
 		usedNames = set() if usedNames is None else usedNames
 
 		self.setSubTask(model)
-		SMDs = model.getSMD(f"_lod{lodIdx}" if lodIdx > 0 else "", boneMap = self.__boneMap)
+		SMDs = model.getSMD(f"_lod{lodIdx}" if lodIdx > 0 else "", boneMap = self.__boneMap, maxVerts = self.maxSmdVerts)
 
 		smdNames:dict[str, list[str]] = {}
 		self.clearSubTask()
@@ -493,12 +508,17 @@ class SourceModel(Terminable):
 		fullSMD = "\n".join(("version 1", skeSMD))
 
 		collisionSmd = None
-		if self.__collision is not None and lodIdx == 0:
-			self.setSubTask(self.__collision)
-			colMdl = self.__collision.getModel(singleMesh = True, nodeFilter = self.collisionNodeFilter)
-			self.setSubTask(colMdl)
-			collisionSmd = colMdl.getSMD(dontSplit = True)[0]
-			SMDs.append(collisionSmd)
+		if lodIdx == 0:
+			if self.collisionModel is not None:
+				self.setSubTask(self.collisionModel)
+				collisionSmd = self.collisionModel.getSMD(dontSplit = True, boneMap = self.__boneMap)[0]
+				SMDs.append(collisionSmd)
+			elif self.__collision is not None:
+				self.setSubTask(self.__collision)
+				colMdl = self.__collision.getModel(singleMesh = True, nodeFilter = self.collisionNodeFilter)
+				self.setSubTask(colMdl)
+				collisionSmd = colMdl.getSMD(dontSplit = True)[0]
+				SMDs.append(collisionSmd)
 
 		for smd in SafeIter(self, SMDs):
 			smd:SMD
@@ -657,6 +677,7 @@ class SourceModel(Terminable):
 
 		if not exportCollisionModel:
 			self.__collision = None
+			self.collisionModel = None
 		
 		log.log(f"Exporting {self.name} to Source")
 		log.addLevel()
@@ -1101,11 +1122,12 @@ class Model(Terminable):
 
 		return tuple(merged.items())
 
-	def getSMD(self, suffix:str = "", dontSplit:bool = False, boneMap:dict[int, int] = None):
+	def getSMD(self, suffix:str = "", dontSplit:bool = False, boneMap:dict[int, int] = None, maxVerts:int = None):
 		log.log("Writing model SMD")
 		log.addLevel()
 
 		smdFiles:list[SMD] = []
+		vertLimit = maxVerts or MAX_SOURCE_VERTS
 		
 		
 		invY = lambda v: (v[0], v[1], -v[2])
@@ -1121,7 +1143,7 @@ class Model(Terminable):
 			log.log(f"Building {obj.name} ({obj.faceCount} faces)")
 			log.addLevel()
 			
-			subObjCnt = ((obj.faceCount * 3) // MAX_SOURCE_VERTS) + 1
+			subObjCnt = 1 if obj.faceCount == 0 else ((obj.faceCount * 3 - 1) // vertLimit) + 1
 
 			if subObjCnt > 1:
 				if dontSplit:
@@ -1131,7 +1153,7 @@ class Model(Terminable):
 				else:
 					log.log(f"Model has too many verts, cutting into {subObjCnt} models")
 			
-			getFcnt = lambda id: (id * MAX_SOURCE_VERTS) // 3
+			getFcnt = lambda id: (id * vertLimit) // 3
 
 			if skeleton is not None:
 				parentBone = skeleton.getNodeByName(obj.name)
@@ -1145,7 +1167,8 @@ class Model(Terminable):
 				else:
 					smd = SMD(f"{obj.name}{suffix}", obj.name)
 				
-				for i in SafeRange(self, getFcnt(objId), min(getFcnt(objId + 1), obj.faceCount)):
+				endFace = obj.faceCount if dontSplit else min(getFcnt(objId + 1), obj.faceCount)
+				for i in SafeRange(self, getFcnt(objId), endFace):
 					if i in obj.materials:
 						curMat = obj.materials[i]
 					
@@ -1303,6 +1326,14 @@ class Model(Terminable):
 	@property
 	def vertCnt(self):
 		return len(self.__vertices)
+
+	@property
+	def vertices(self):
+		return self.__vertices
+
+	@property
+	def uvs(self):
+		return self.__uvs
 
 	@property
 	def skeleton(self):
@@ -2349,9 +2380,16 @@ class DynModel(RendInst):
 
 		for vd in vertexDatas:
 			if vd is not None and vd[0].getSkin() is not None:
-				rawSkin.update((vd[1] + j, links) for j, links in enumerate(vd[0].getSkin()) if links)
+				ofs = vd[1]
+				for j, links in enumerate(vd[0].getSkin()):
+					if links:
+						rawSkin[ofs + j] = links
+
+		if not rawSkin:
+			return
 
 		nodes = self.geomNodeTree.getNodes()
+		verts = mdl.vertices
 
 		for obj, orgTms, nodeIds in zip(mdl, skinnedMesh.boneOrgTms, skinnedMesh.boneNodeIds):
 			# Coincident control bones cannot be disambiguated by bind position.
@@ -2359,18 +2397,50 @@ class DynModel(RendInst):
 				if nodeId in self.__skinNodes else bindNode(nodes, tm)
 				for nodeId, tm in zip(nodeIds, orgTms)]
 
-			# Skin vertices use inverse-bind rest, which can differ from the rigid skeleton's initial pose.
-			transforms = [matrixMul(bone.wtm, tuple(tuple(tm[j][i] for j in range(4)) for i in range(3)) + ((0, 0, 0, 1),))
-				if bone is not None else None for bone, tm in zip(bones, orgTms)]
-			for f in obj.faces:
-				for v in f:
-					links = rawSkin.get(v)
+			nBones = len(bones)
+			boneIdxArr = [b.idx if b is not None else -1 for b in bones]
+			mats = np.zeros((nBones, 3, 4), dtype=np.float64)
+			for bi, (bone, tm) in enumerate(zip(bones, orgTms)):
+				if bone is not None:
+					invBind = np.array((
+						(tm[0][0], tm[1][0], tm[2][0], tm[3][0]),
+						(tm[0][1], tm[1][1], tm[2][1], tm[3][1]),
+						(tm[0][2], tm[1][2], tm[2][2], tm[3][2]),
+						(0.0, 0.0, 0.0, 1.0),
+					), dtype=np.float64)
+					mats[bi] = (np.asarray(bone.wtm, dtype=np.float64) @ invBind)[:3]
 
-					if links and v not in mdl.skin and all(0 <= b < len(bones) and bones[b] is not None for b, _ in links):
-						vertex = mdl.getVertex(v)
-						posed = [(vectorTransform(transforms[b], vertex), w) for b, w in links]
-						mdl.setVertex(v, (sum(p[i] * w for p, w in posed) for i in range(3)))
-						mdl.skin[v] = tuple((bones[b].idx, w) for b, w in links)
+			if not obj.faces:
+				continue
+
+			uniq = np.unique(np.asarray(obj.faces, dtype=np.int64)).tolist()
+			vList = []
+			linksList = []
+			for v in uniq:
+				if v in mdl.skin:
+					continue
+				links = rawSkin.get(v)
+				if links and all(0 <= b < nBones and boneIdxArr[b] >= 0 for b, _ in links):
+					vList.append(v)
+					linksList.append(links)
+					mdl.skin[v] = tuple((boneIdxArr[b], w) for b, w in links)
+
+			if not vList:
+				continue
+
+			maxK = max(len(ls) for ls in linksList)
+			pts = np.array([verts[v] for v in vList], dtype=np.float64)
+			out = np.zeros_like(pts)
+			for k in range(maxK):
+				bCol = np.fromiter((ls[k][0] if k < len(ls) else 0 for ls in linksList), dtype=np.int64, count=len(vList))
+				wCol = np.fromiter((ls[k][1] if k < len(ls) else 0.0 for ls in linksList), dtype=np.float64, count=len(vList))
+				if not wCol.any():
+					continue
+				mk = mats[bCol]
+				out += wCol[:, None] * (np.einsum("nij,nj->ni", mk[:, :, :3], pts) + mk[:, :, 3])
+
+			for v, p in zip(vList, out.tolist()):
+				verts[v] = (p[0], p[1], p[2])
 
 	def getModel(self, lodId:int):
 		self.computeData()

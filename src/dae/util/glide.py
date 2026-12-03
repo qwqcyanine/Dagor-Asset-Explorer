@@ -56,6 +56,25 @@ def tankSuspension(blk:dict, wheelCount:int = None):
 
 	return round(sagCm, 1), round(bumpCm, 1), dampingPct
 
+def tankGearSpeeds(blk:dict):
+	"""(maxFwdKmh, maxRevKmh) from WT gearbox kinematics, or (None, None) when incomplete."""
+	phys = (blk or {}).get("VehiclePhys") or {}
+	eng = phys.get("engine") or {}
+	mech = phys.get("mechanics") or {}
+	ratios = (mech.get("gearRatios") or {}).get("ratio") or []
+	rpm = float(eng.get("maxRPM") or 0)
+	rad = float(mech.get("driveGearRadius") or 0)
+	dr = float(mech.get("mainGearRatio") or 0) * float(mech.get("sideGearRatio") or 0)
+
+	if rpm <= 0 or rad <= 0 or dr <= 0 or not ratios:
+		return None, None
+
+	kmh = lambda r: round(rpm / (r * dr) * (2 * pi * rad) * 0.06, 1)
+	pos = [float(r) for r in ratios if float(r) > 0]
+	neg = [-float(r) for r in ratios if float(r) < 0]
+
+	return (kmh(min(pos)) if pos else None), (kmh(min(neg)) if neg else None)
+
 def defaultOptions(blk:dict, skeleton = None):
 	"""Export options the user can edit, prefilled from the War Thunder vehicle blk."""
 	if isAircraft(blk):
@@ -75,14 +94,15 @@ def defaultOptions(blk:dict, skeleton = None):
 	mass = phys.get("Mass", {}).get("TakeOff", blk.get("mass", 20000))
 	wheelCount = len(getWheels(skeleton)) if skeleton is not None else None
 	sagCm, _, dampingPct = tankSuspension(blk, wheelCount)
+	gearFwd, gearRev = tankGearSpeeds(blk)
 
 	return {
 		# WT tanks with neutralGearRatio (e.g. ZTZ-99A, Leopard 2, Abrams) have dual-flow neutral counter-rotation;
 		# older clutch_braking / side_final_drive tanks without it pivot around the braked inner track
 		"singleFlow": mech.get("neutralGearRatio") is None and mech.get("steerType", "clutch_braking") not in ("differential", "double_differential"),
 		"mass": min(float(mass), 50000), # GMod clamps physics mass to 50000
-		"maxFwdSpeed": float(blk.get("maxFwdSpeed", 60)),
-		"maxRevSpeed": float(blk.get("maxRevSpeed", 15)),
+		"maxFwdSpeed": gearFwd if gearFwd is not None else float(blk.get("maxFwdSpeed", 60)),
+		"maxRevSpeed": gearRev if gearRev is not None else float(blk.get("maxRevSpeed", 15)),
 		"suspensionSag": sagCm,
 		"suspensionDamping": dampingPct,
 		"upgraded": True,
@@ -202,6 +222,8 @@ def cacheHQTextures(gameRoot:str, textures:list[str]):
 
 	return found
 
+_GRP_COUNTRY = {"usa": "us", "se": "sw"}
+
 def findTankBlk(assetPath:str, modelName:str):
 	"""Walk up from the asset file to the War Thunder root and read the tank blk whose model matches. Returns None if not found.
 	Each weapon also gets "weaponBlk" (its gamedata blk) when readable."""
@@ -212,19 +234,37 @@ def findTankBlk(assetPath:str, modelName:str):
 
 	vfs = VROMFS(path.join(d, "aces.vromfs.bin"))
 	low = modelName.lower()
-	# blk files are named <country>_<model>.blk
-	for f in vfs.files:
-		if f.startswith("gamedata/units/tankmodels/") and f.count("/") == 3 and (f.endswith(f"_{low}.blk") or f.endswith(f"/{low}.blk")):
+	compact = low.replace("_", "")
+	stem = path.splitext(path.basename(assetPath))[0].lower()
+	country = _GRP_COUNTRY.get(stem.split("_", 1)[0], stem.split("_", 1)[0]) if "_" in stem else ""
+
+	tankBlks = [f for f in vfs.files if f.startswith("gamedata/units/tankmodels/") and f.count("/") == 3 and f.endswith(".blk")]
+
+	# check exact suffix, then substring (e.g. us_m1a2_sep3_abrams.blk -> m1a2_sep3), then full scan; prefer matching country
+	def rank(f):
+		base = f.rsplit("/", 1)[-1][:-4]
+		if base == low or base.endswith(f"_{low}"):
+			tier = 0
+		elif low in base or compact in base.replace("_", ""):
+			tier = 1
+		else:
+			tier = 2
+		return (tier, base == "aaa_dummy", not (country and base.startswith(f"{country}_")), base)
+
+	for f in sorted(tankBlks, key = rank):
+		try:
 			blk = vfs.readBlk(f)
+		except Exception:
+			continue
 
-			if str(blk.get("model", "")).lower() == low:
-				for w in tankAllWeapons(blk):
-					try:
-						w["weaponBlk"] = vfs.readBlk(str(w.get("blk", "")).lower())
-					except Exception:
-						pass
+		if str(blk.get("model", "")).lower() == low:
+			for w in tankAllWeapons(blk):
+				try:
+					w["weaponBlk"] = vfs.readBlk(str(w.get("blk", "")).lower())
+				except Exception:
+					pass
 
-				return blk
+			return blk
 
 	return None
 
@@ -1740,6 +1780,16 @@ if SERVER then
     end
 
     function ENT:CreateFeatures()
+        local phys = self:GetPhysicsObject()
+        if IsValid( phys ) then
+            local mins, maxs = phys:GetAABB()
+            local sx, sy, sz = ( maxs[1] - mins[1] ) * 0.0254, ( maxs[2] - mins[2] ) * 0.0254, ( maxs[3] - mins[3] ) * 0.0254
+            -- x64 cestudiomdl can write 4-12x inflated multi-hull inertia into .phy; cap to tapered hull box inertia
+            local m = phys:GetMass() * 0.65 / 12
+            local cur = phys:GetInertia()
+            phys:SetInertia( Vector( math.min( cur[1], m * ( sy * sy + sz * sz ) ), math.min( cur[2], m * ( sx * sx + sz * sz ) ), math.min( cur[3], m * ( sx * sx + sy * sy ) ) ) )
+        end
+
         self:SetDifferentialRatio( {diff:.3f} )
         -- War Thunder gearbox: rated power at the redline of every gear, more torque below it (see GetTransmissionTorque)
         self:SetMinRPMTorque( {maxTorque * torqueRise:.0f} )

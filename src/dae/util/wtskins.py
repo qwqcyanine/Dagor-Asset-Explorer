@@ -45,7 +45,7 @@ def replacements(text):
 		fields = {}
 		while i < len(tokens) and tokens[i] != '}':
 			key = tokens[i]
-			if key not in ('from', 'to') or key in fields or tokens[i + 1:i + 4] != [':', 't', '='] or i + 4 >= len(tokens):
+			if key not in ('from', 'to', 'param') or key in fields or tokens[i + 1:i + 4] != [':', 't', '='] or i + 4 >= len(tokens):
 				raise ValueError("Invalid replace_tex entry")
 			try:
 				fields[key] = json.loads(tokens[i + 4])
@@ -54,7 +54,7 @@ def replacements(text):
 			if not isinstance(fields[key], str) or not fields[key]:
 				raise ValueError("Empty replace_tex filename")
 			i += 5
-		if i >= len(tokens) or set(fields) != {'from', 'to'}:
+		if i >= len(tokens) or not {'from', 'to'} <= set(fields):
 			raise ValueError("Incomplete replace_tex entry")
 		result.append((fields['from'].lower(), fields['to']))
 		i += 1
@@ -301,7 +301,7 @@ def _loadBuiltinTarget(gameRoot: Path, target: str, key: str) -> bytes:
 		ddsxPath = Path(gameRoot) / "cache/content" / h[:2] / f"{h[2:]}.ddsx"
 		if not ddsxPath.is_file():
 			import requests
-			url = f"https://dldata-aws.warthunder.com/production/{h}.ddsx"
+			url = f"https://dldata-aws.warthunder.com/production/{h[:2]}/{h[2:]}.ddsx"
 			resp = requests.get(url, timeout=30)
 			resp.raise_for_status()
 			ddsxPath.parent.mkdir(parents=True, exist_ok=True)

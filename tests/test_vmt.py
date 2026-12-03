@@ -122,6 +122,17 @@ class VMTTest(unittest.TestCase):
                 else:
                     self.assertNotIn('$alphatest', vmt)
 
+    def test_alphatest_uses_detail_blendmode2_so_cutout_alpha_survives(self):
+        mat = material("dynamic_tank_net_atest", {0: "camo_net_d_barracuda_c*", 1: "us_camo_olive*", 2: "camo_net_d_barracuda_n*"}, "atest=128")
+        vmt = mat.getVMT(TexturePathDict("wt"))
+        self.assertIn("$alphatest 1", vmt)
+        self.assertIn("$alphatestreference 0.501961", vmt)
+        self.assertIn("$nocull 1", vmt)
+        self.assertIn('$detail "models/wt/us_camo_olive"', vmt)
+        self.assertIn("$detailblendmode 2", vmt)
+        self.assertIn("$detailblendfactor 0.85", vmt)
+        self.assertNotIn("$detailblendmode 4", vmt)
+
     def test_tank_camo_exponent_and_normal_unit_z(self):
         from io import BytesIO
         from PIL import Image

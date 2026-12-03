@@ -54,6 +54,39 @@ class GlideTest(unittest.TestCase):
         self.assertFalse(defaultOptions({"VehiclePhys": {"mechanics": {"steerType": "clutch_braking", "neutralGearRatio": 2.1}}})["singleFlow"])
         self.assertTrue(defaultOptions({"VehiclePhys": {"mechanics": {"steerType": "clutch_braking"}}})["singleFlow"])
 
+        # Gearbox kinematics override WT's dummy 75/10 AI speed hints (e.g. M1A2 SEPv3)
+        abrams = {
+            "maxFwdSpeed": 75.0, "maxRevSpeed": 10.0,
+            "VehiclePhys": {
+                "engine": {"maxRPM": 3000.0},
+                "mechanics": {
+                    "driveGearRadius": 0.32, "mainGearRatio": 0.888, "sideGearRatio": 4.67,
+                    "gearRatios": {"ratio": [-2.289, -8.305, 0.0, 5.887, 3.021, 1.891, 1.278]},
+                },
+            },
+        }
+        opts = defaultOptions(abrams)
+        self.assertAlmostEqual(opts["maxFwdSpeed"], 68.3, places=1)
+        self.assertAlmostEqual(opts["maxRevSpeed"], 38.1, places=1)
+
+    def test_find_tank_blk_matches_suffixed_and_country_and_model_field(self):
+        from unittest.mock import patch
+        from util.glide import findTankBlk
+
+        blks = {
+            "gamedata/units/tankmodels/uk_m1a2_sep3_abrams.blk": {"model": "m1a2_sep3", "country": "uk"},
+            "gamedata/units/tankmodels/us_m1a2_sep3_abrams.blk": {"model": "m1a2_sep3", "country": "us"},
+            "gamedata/units/tankmodels/cn_m41_a3_walker_bulldog.blk": {"model": "m41a3", "country": "cn"},
+        }
+        class FakeVfs:
+            files = list(blks)
+            def readBlk(self, f): return dict(blks[f])
+
+        with patch("util.glide.findGameRoot", return_value="wt"), patch("util.glide.VROMFS", return_value=FakeVfs()):
+            self.assertEqual(findTankBlk("wt/content/base/res/tanks/usa_m1a2_sep3.grp", "m1a2_sep3")["country"], "us")
+            self.assertEqual(findTankBlk("wt/content/base/res/tanks/uk_m1a2_sep3.grp", "m1a2_sep3")["country"], "uk")
+            self.assertEqual(findTankBlk("wt/content/base/res/tanks/cn_m41_bulldog.grp", "m41a3")["country"], "cn")
+
     def test_wheels_lifted_by_suspension_travel(self):
         class Node:
             def __init__(self, name, x, y, z):
@@ -966,3 +999,4 @@ class TankSmokeTest(unittest.TestCase):
         plainLua = generateLua("wt_plain", "Plain", "models/wt_glide/plain.mdl", Skeleton(), None)
         self.assertNotIn("function ENT:OnActivateWeapon", plainLua)
         self.assertNotIn("function ENT:WeaponThink", plainLua)
+        self.assertIn("phys:SetInertia(", plainLua)
