@@ -2261,87 +2261,15 @@ end
         weapon.CrosshairImage = ""
     end''' if hasTankSecondary else ""
 
-	reloadLenSec = max(0.0, (cannon["reloadDelay"] if cannon["isAutocannon"] else cannon["fireDelay"]) - reloadSoundDelay) if reloadSound else -1.0
-	reloadSwitchBlock = f'''
-            local sound_wait = Max(0, delay - {reloadLenSec:.2f})
-            self.wtReloadSoundAt = now + sound_wait''' if reloadSound else ""
+	selectWeaponBlock = ""
 
-	selectWeaponBlock = f'''
+	tankWeaponThink = '''
 
-    local WT_SHELL_SWAP_GRACE = 0.85
-
-    -- Commit a main-cannon ammo change and begin the full breech/belt reload
-    function ENT:CommitCannonShellSwap(slot_index, weapon)
-        local target_shell = weapon and weapon.wtShellIndex
-        if not target_shell then return end
-
-        self.wtPendingCannonSlot = nil
-        self.wtPendingSwapAt = nil
-
-        if self.wtLoadedShell == target_shell then return end
-
-        self.wtLoadedShell = target_shell
-
-        -- Keep non-loaded cannon slots in clean standby so cycling past them never triggers a phantom reload
-        for _, other in ipairs(self.weapons) do
-            if other ~= weapon and other.wtShellIndex and other.MaxAmmo > 0 then
-                other.ammo = other.MaxAmmo
-                other.isReloading = false
-            end
-        end
-
-        if weapon.MaxAmmo > 0 then
-            local now = CurTime()
-            local delay = Max(weapon.ReloadDelay or 1, 0.5)
-
-            weapon.ammo = 0
-            weapon.isReloading = true
-            weapon.nextReload = now + delay
-            weapon.nextFire = weapon.nextReload
-            self:MarkWeaponDataAsDirty(){reloadSwitchBlock}
-        end
-    end
-
-    -- War Thunder shell switching: cycling past another shell to reach MG/smoke never triggers a reload;
-    -- lingering on a different shell for WT_SHELL_SWAP_GRACE or pulling the trigger commits the swap.
-    function ENT:SelectWeaponIndex(index)
-        BaseClass.SelectWeaponIndex(self, index)
-
-        local active_idx = self:GetWeaponIndex()
-        local new_w = self.weapons and self.weapons[active_idx]
-
-        if new_w and new_w.wtShellIndex and new_w.wtShellIndex ~= self.wtLoadedShell then
-            self.wtPendingCannonSlot = active_idx
-            self.wtPendingSwapAt = CurTime() + WT_SHELL_SWAP_GRACE
-        else
-            self.wtPendingCannonSlot = nil
-            self.wtPendingSwapAt = nil
-        end
-    end''' if hasMultiShell else ""
-
-	pendingSwapCheck = '''        local now = CurTime()
-        local active_idx = self.weaponState and self.weaponState.index or 0
-
-        if self.wtPendingCannonSlot then
-            local pending_w = self.weapons[active_idx]
-
-            if self.wtPendingCannonSlot == active_idx and pending_w and pending_w.wtShellIndex and pending_w.wtShellIndex ~= self.wtLoadedShell then
-                if now >= (self.wtPendingSwapAt or 0) or self:GetInputBool(1, "attack") then
-                    self:CommitCannonShellSwap(active_idx, pending_w)
-                end
-            else
-                self.wtPendingCannonSlot = nil
-                self.wtPendingSwapAt = nil
-            end
-        end
-
-''' if hasMultiShell else "        local now = CurTime()\n\n"
-
-	tankWeaponThink = f'''
-
-    -- Glide only thinks the active weapon; handle deferred shell swaps and finish holstered reloads
+    -- Glide only thinks the active weapon; finish holstered reloads in the background
     function ENT:WeaponThink(self_tbl)
-{pendingSwapCheck}        for index, weapon in ipairs(self.weapons) do
+        local now = CurTime()
+
+        for index, weapon in ipairs(self.weapons) do
             local is_unloaded_alt = weapon.wtShellIndex and weapon.wtShellIndex ~= self.wtLoadedShell
 
             if not is_unloaded_alt and index ~= self.weaponState.index and weapon.MaxAmmo > 0 and weapon.ammo == 0 and now > weapon.nextReload then
@@ -3128,7 +3056,11 @@ if SERVER then
             return false
         end
 
-        local shell = WT_SHELLS[shell_idx] or WT_SHELL
+        -- War Thunder breech logic: fire the round currently chambered in the breech;
+        -- only after firing it does the gun switch and reload into the newly selected shell.
+        local loaded_idx = self.wtLoadedShell or shell_idx
+        local switched_shell = loaded_idx ~= shell_idx
+        local shell = WT_SHELLS[loaded_idx] or WT_SHELL
         local aim_pos = self:GetTurretAimPosition()
         local projectile_pos = self:GetProjectileStartPos()
         local dir = aim_pos - projectile_pos
@@ -3252,8 +3184,32 @@ if SERVER then
             end
         end
 
+        local now = CurTime()
+
+        if switched_shell then
+            self.wtLoadedShell = shell_idx
+
+            if weapon.MaxAmmo > 0 then
+                weapon.ammo = 1
+            end
+        end
+
+        local will_reload = weapon.MaxAmmo > 0 and (weapon.ammo or 0) <= 1
+        local ready_at = now + (will_reload and Max(weapon.ReloadDelay or 0, weapon.FireDelay or 0) or (weapon.FireDelay or 0))
+
+        for _, other in ipairs(self.weapons) do
+            if other ~= weapon and other.wtShellIndex then
+                other.nextFire = Max(other.nextFire or 0, ready_at)
+
+                if switched_shell and other.MaxAmmo > 0 then
+                    other.ammo = other.MaxAmmo
+                    other.isReloading = false
+                end
+            end
+        end
+
         self:EmitSound(self.TurretFireSound, 100, math.random(95, 105), self.TurretFireVolume)
-        self:SetNW2Float("WTRecoilTime", CurTime()){reloadScheduleLine}
+        self:SetNW2Float("WTRecoilTime", now){reloadScheduleLine}
 
         local eff = EffectData()
         eff:SetOrigin(projectile_pos + dir * (16 + shell.MuzzleScale * 14))
