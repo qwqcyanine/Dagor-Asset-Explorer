@@ -1,6 +1,6 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QDialog, QWidget, QComboBox, QDoubleSpinBox, QFormLayout, QDialogButtonBox, QPushButton, QScrollArea, QLabel
-from util.enums import SETTINGS_VTF_FORMAT, VTF_FORMAT_DXT5, VTF_FORMAT_RGBA8888
+from util.enums import SETTINGS_VTF_FORMAT, VTF_FORMAT_BC7, VTF_FORMAT_DXT5, VTF_FORMAT_RGBA8888
 from util.i18n import tr
 from util.settings import SETTINGS
 from util.wtloadout import presetLabel
@@ -9,7 +9,7 @@ from util.wtloadout import presetLabel
 class GlideOptionsDialog(QDialog):
 	"""Lets the user tweak vehicle stats before a Glide export. Values come prefilled from util.glide.defaultOptions."""
 
-	def __init__(self, parent:QWidget, options:dict, modelName=None, loadouts=(), slots=(), preview=None, weaponLabels=None, gameRoot=None):
+	def __init__(self, parent:QWidget, options:dict, modelName=None, loadouts=(), slots=(), preview=None, weaponLabels=None, gameRoot=None, grpPath=None):
 		super().__init__(parent)
 
 		self.setWindowTitle(tr("Glide export options"))
@@ -119,13 +119,14 @@ class GlideOptionsDialog(QDialog):
 		self.vtfFormat = QComboBox()
 		self.vtfFormat.addItem("DXT5", VTF_FORMAT_DXT5)
 		self.vtfFormat.addItem("RGBA8888", VTF_FORMAT_RGBA8888)
+		self.vtfFormat.addItem(tr("BC7 (VTFLib++)"), VTF_FORMAT_BC7)
 		initFmt = options.get("vtfFormat") or SETTINGS.getValue(SETTINGS_VTF_FORMAT)
 		fmtIdx = self.vtfFormat.findData(initFmt)
 		self.vtfFormat.setCurrentIndex(fmtIdx if fmtIdx >= 0 else 0)
 		self.form.addRow(tr("VTF texture format"), self.vtfFormat)
 
 		from gui.skinImportWidget import SkinImportWidget
-		self.skins = SkinImportWidget(self, modelName, gameRoot)
+		self.skins = SkinImportWidget(self, modelName, gameRoot, grpPath=grpPath)
 		self.form.addRow(tr("MDL skins"), self.skins)
 
 		buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)

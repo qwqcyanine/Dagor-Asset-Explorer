@@ -1691,12 +1691,8 @@ def exportInfantrySource(
 				texName, texFile, texOutPath, vtfFile, texType = job
 				if stop.is_set():
 					return False
-				cmd = [
-					vtfCmd, "-file", path.normpath(texFile), "-output", texOutPath,
-					"-format", vtfFormat, "-alphaformat", vtfFormat,
-				]
-				if texType == TEXTURE_NORMAL:
-					cmd += ["-flag", "NORMAL"]
+				from util.vtf import buildVtfCmdArgs
+				cmd = buildVtfCmdArgs(vtfCmd, texFile, texOutPath, vtfFormat = vtfFormat, texType = texType)
 				ret = Popen(cmd).wait()
 				if ret != 0 or not path.isfile(vtfFile):
 					stop.set()

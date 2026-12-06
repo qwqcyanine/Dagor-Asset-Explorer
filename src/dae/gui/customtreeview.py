@@ -19,7 +19,7 @@ from threading import Event
 from parse.material import DDSx, DDSxTexturePack2
 from parse.realres import RendInst, DynModel, ModelContainer, GeomNodeTree
 from gui.glideOptionsDialog import GlideOptionsDialog
-from util.glide import GLIDE_KEEP_BONES, TRACK_R_SUFFIX, cacheHQTextures, compileSmokeModels, defaultOptions, findGameRoot, findTankBlk, glideCollisionNodes, hiddenNodes, prepareTankSmoke, splitTrackMaterials, tankMassCenter, writeAddon
+from util.glide import GLIDE_KEEP_BONES, TRACK_R_SUFFIX, cacheHQTextures, compileShellModel, compileSmokeModels, defaultOptions, findGameRoot, findTankBlk, glideCollisionNodes, hiddenNodes, prepareTankShell, prepareTankSmoke, splitTrackMaterials, tankKeepBones, tankMassCenter, writeAddon
 from util.glide import aircraftCollisionNodes, aircraftHiddenNodes, aircraftKeepBones, controlSurfaces, findAircraftBlk, findAircraftCollision, gearSequences, isAircraft
 from util.a2d import A2D
 import re
@@ -585,12 +585,13 @@ class PreviewModel(CustomAction):
 
 def _resolveVtfFormat(action) -> str:
 	fmt = getattr(action, "vtfFormat", None)
-	if fmt not in (VTF_FORMAT_DXT5, VTF_FORMAT_RGBA8888):
+	valid = (VTF_FORMAT_DXT5, VTF_FORMAT_RGBA8888, VTF_FORMAT_BC7)
+	if fmt not in valid:
 		try:
 			fmt = SETTINGS.getValue(SETTINGS_VTF_FORMAT)
 		except KeyError:
 			fmt = VTF_FORMAT_DXT5
-	return fmt if fmt in (VTF_FORMAT_DXT5, VTF_FORMAT_RGBA8888) else VTF_FORMAT_DXT5
+	return fmt if fmt in valid else VTF_FORMAT_DXT5
 
 
 class ExportToSource(SaveAction):
@@ -618,11 +619,12 @@ class ExportToSource(SaveAction):
 		fmtBox = QComboBox()
 		fmtBox.addItem("DXT5", VTF_FORMAT_DXT5)
 		fmtBox.addItem("RGBA8888", VTF_FORMAT_RGBA8888)
+		fmtBox.addItem(tr("BC7 (VTFLib++)"), VTF_FORMAT_BC7)
 		fmtIdx = fmtBox.findData(_resolveVtfFormat(self))
 		fmtBox.setCurrentIndex(fmtIdx if fmtIdx >= 0 else 0)
 		fmtRow.addWidget(fmtBox)
 		layout.addLayout(fmtRow)
-		skins = SkinImportWidget(dialog, self.item.asset.name, findGameRoot(self.item.asset.filePath))
+		skins = SkinImportWidget(dialog, self.item.asset.name, findGameRoot(self.item.asset.filePath), grpPath=self.item.asset.filePath)
 		layout.addWidget(skins)
 		buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
 		buttons.accepted.connect(dialog.accept)
@@ -664,7 +666,8 @@ class ExportToSource(SaveAction):
 
 		compiler = SETTINGS.getValue(SETTINGS_STUDIOMDL_PATH)
 		gameInfo = SETTINGS.getValue(SETTINGS_GAMEINFO_PATH)
-		vtfCmd = SETTINGS.getValue(SETTINGS_VTFCMD_PATH) or VTFCMD_PATH
+		from util.vtf import detectVtfCmd, buildVtfCmdArgs
+		vtfCmd = detectVtfCmd(SETTINGS.getValue(SETTINGS_VTFCMD_PATH))
 		requiredPaths = []
 		if exportSMDs and not dontCompile:
 			requiredPaths.append(("StudioMDL", compiler))
@@ -704,7 +707,8 @@ class ExportToSource(SaveAction):
 			if not exportTex or not exportSMDs:
 				raise ValueError("Skin import requires SMD and texture export")
 			from util.wtskins import importSkins
-			report = importSkins(qc, smdl.model.materials, texturePaths, self.skinArchives, vtfCmd, asset.name, findGameRoot(asset.filePath), vtfFormat = vtfFormat)
+			self.setTaskStatus(tr("Importing skins"))
+			report = importSkins(qc, smdl.model.materials, texturePaths, self.skinArchives, vtfCmd, asset.name, findGameRoot(asset.filePath), vtfFormat = vtfFormat, grpPath = asset.filePath)
 			for skin in report:
 				log.log(f"Skin {skin['skin']}: {skin['name']}; unused replacements: {skin['unused']}")
 		compileTargets = self.compileTargets(qc) if exportSMDs else []
@@ -817,19 +821,7 @@ class ExportToSource(SaveAction):
 						if stop.is_set() or self.shouldTerminate:
 							return False
 
-						cmd = [
-							vtfCmd,
-							"-file",
-							path.normpath(texFile),
-							"-output",
-							texOutPath,
-							"-format",
-							vtfFormat,
-							"-alphaformat",
-							vtfFormat,
-						]
-						if texType == TEXTURE_NORMAL:
-							cmd += ["-flag", "NORMAL"]
+						cmd = buildVtfCmdArgs(vtfCmd, texFile, texOutPath, vtfFormat = vtfFormat, texType = texType)
 
 						pipes = Popen(cmd)
 
@@ -946,14 +938,14 @@ class ExportToGlide(ExportToSource):
 			MessageBox(str(error)).exec_()
 			return False
 
-		dialog = GlideOptionsDialog(self.mainWindow, defaultOptions(self.blk, asset.geomNodeTree), self.item.asset.name, presets(self.blk or {}), slots, self.previewLoadout, labels, findGameRoot(asset.filePath))
+		dialog = GlideOptionsDialog(self.mainWindow, defaultOptions(self.blk, asset.geomNodeTree), self.item.asset.name, presets(self.blk or {}), slots, self.previewLoadout, labels, findGameRoot(asset.filePath), grpPath=asset.filePath)
 
 		if dialog.exec_() != QDialog.Accepted:
 			return False
 
 		self.options = dialog.options()
 		self.vtfFormat = self.options.pop("vtfFormat", None)
-		if self.vtfFormat in (VTF_FORMAT_DXT5, VTF_FORMAT_RGBA8888):
+		if self.vtfFormat in (VTF_FORMAT_DXT5, VTF_FORMAT_RGBA8888, VTF_FORMAT_BC7):
 			SETTINGS.setValue(SETTINGS_VTF_FORMAT, self.vtfFormat)
 		self.skinArchives = self.options.pop("skins", [])
 		try:
@@ -975,6 +967,9 @@ class ExportToGlide(ExportToSource):
 					log.log(f"War Thunder animation unreadable: {e}", 2)
 			elif isAircraft(self.blk):
 				self.blk = None
+				self.keepBones = tankKeepBones(self.blk)
+			else:
+				self.keepBones = tankKeepBones(self.blk)
 		except Exception as error:
 			print(format_exc())
 			MessageBox(str(error)).exec_()
@@ -995,12 +990,15 @@ class ExportToGlide(ExportToSource):
 			targets += compileMissiles(targets[0][0], self.loadout)
 		if getattr(self, "smoke", None):
 			targets += compileSmokeModels(targets[0][0], self.smdl.model.skeleton, self.smoke)
+		if getattr(self, "shell", None):
+			targets += compileShellModel(targets[0][0], self.shell)
 		return targets
 
 	def prepareSourceModel(self, smdl):
 		self.splitNozzles = False
 		self.loadout = []
 		self.smoke = None
+		self.shell = None
 		if isAircraft(self.blk):
 			if self.options.get("loadout"):
 				from util.wtloadout import apply
@@ -1028,6 +1026,10 @@ class ExportToGlide(ExportToSource):
 			self.smoke = prepareTankSmoke(self.blk, smdl.model, findGameRoot(self.item.asset.filePath), self.options["upgraded"])
 		except Exception as error:
 			log.log(f"Smoke launcher export skipped: {error}", 2)
+		try:
+			self.shell = prepareTankShell(self.blk, smdl.model, findGameRoot(self.item.asset.filePath), self.options["upgraded"])
+		except Exception as error:
+			log.log(f"Shell model export skipped: {error}", 2)
 
 	def save(self, output:str):
 		asset:DynModel = self.item.asset
@@ -1057,7 +1059,8 @@ class ExportToGlide(ExportToSource):
 
 		skeleton = self.smdl.model.skeleton
 		self.setTaskStatus(tr("Extracting War Thunder sounds"))
-		writeAddon(addonDir, className, name.replace("_", " "), f"models/{self.modelPath}/{name}.mdl", skeleton, blk, self.tracks, self.options, findGameRoot(asset.filePath), self.a2d, self.surfaces, SETTINGS.getValue(SETTINGS_VTFCMD_PATH) or VTFCMD_PATH, nozzleModel = f"models/{self.modelPath}/{name}_nozzles.mdl" if self.splitNozzles else None, loadout = self.loadout, labels = getattr(self, "weaponLabels", None), smoke = getattr(self, "smoke", None))
+		from util.vtf import detectVtfCmd
+		writeAddon(addonDir, className, name.replace("_", " "), f"models/{self.modelPath}/{name}.mdl", skeleton, blk, self.tracks, self.options, findGameRoot(asset.filePath), self.a2d, self.surfaces, detectVtfCmd(SETTINGS.getValue(SETTINGS_VTFCMD_PATH)), nozzleModel = f"models/{self.modelPath}/{name}_nozzles.mdl" if self.splitNozzles else None, loadout = self.loadout, labels = getattr(self, "weaponLabels", None), smoke = getattr(self, "smoke", None), shell = getattr(self, "shell", None))
 		log.log(f"Glide addon written to {addonDir}")
 
 class ExportLODsToSource(ExportToSource):

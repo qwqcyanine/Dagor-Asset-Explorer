@@ -227,6 +227,23 @@ _ZH_CN = {
 	"Cell size: {width}x{height}": "单元格尺寸：{width}x{height}",
 	"Total prop count: {count}": "道具总数：{count}",
 	"Total vegetation count: {count}": "植被总数：{count}",
+	# Auto-mount & VTFLib++ QoL
+	"War Thunder folder": "战争雷霆游戏目录",
+	"Select War Thunder folder": "选择战争雷霆游戏目录",
+	"Auto-detect": "自动检测",
+	"Auto-load game folder on startup": "冷启动自动加载游戏目录",
+	"Mount War Thunder": "快速挂载战雷",
+	"No War Thunder installation found automatically.": "未自动检测到战争雷霆安装目录。",
+	"BC7 (VTFLib++)": "BC7（VTFLib++ 高质量）",
+	# Official downloadable WT skins
+	"[Official DL]": "[官方下载]",
+	"[Built-in]": "[内置迷彩]",
+	"Refresh online": "刷新在线涂装",
+	"Fetch official downloadable War Thunder skins index (e.g. digital camouflage)": "拉取战争雷霆官方可下载涂装索引（例如数码迷彩等）",
+	"Refreshing online skin index...": "正在拉取官方在线涂装索引…",
+	"Online skin index ready ({dl} official downloadable skins for this vehicle)": "官方在线涂装索引已就绪（当前载具共 {dl} 套官方可下载涂装）",
+	"Online skin index refresh failed: {error}": "拉取官方在线涂装索引失败：{error}",
+	"Importing skins": "正在导入与合成涂装",
 }
 
 _TABLES = {

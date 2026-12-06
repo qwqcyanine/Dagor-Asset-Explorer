@@ -12,8 +12,9 @@ VERTEX_SCALE = 40 # same as parse.realres
 
 # names absent from a skeleton are ignored by GeomNodeTree.getReducedBones
 GLIDE_KEEP_BONES = {
-	"bone_turret", "bone_gun", "bone_gun_barrel", "emtr_gun_flame", "bone_camera_driver",
-	*(f"bone_mg_aa_{a}_{i:02d}" for a in "hv" for i in range(1, 3)), # roof machine gun mount
+	"bone_turret", "bone_turret_01", "bone_gun", "bone_gun_barrel", "emtr_gun_flame", "emtr_gun_flame_01", "bone_camera_driver",
+	"bone_mg_aa_h", "bone_mg_aa_v", # unnumbered roof machine gun mount (e.g. cm_34, leopard_2a7v)
+	*(f"bone_mg_aa_{a}_{i:02d}" for a in "hv" for i in range(1, 3)), # numbered roof machine gun mount
 	*(f"{s}_{i:02d}" for s in "lr" for i in range(1, 21)),
 	*(f"bone_wheel_{s}_{i:02d}" for s in "lr" for i in range(1, 21)),
 	# the wheel meshes spin on their own bones: the track is skinned to bone_wheel_*, which only follows the suspension
@@ -21,6 +22,18 @@ GLIDE_KEEP_BONES = {
 	*(f"wheel_{s}_{part}" for s in "lr" for part in ("drive", "front", "back", "top")),
 	*(f"wheel_{s}_{part}_{i:02d}" for s in "lr" for part in ("drive", "front", "back", "top") for i in range(1, 21)),
 }
+
+def tankKeepBones(blk:dict = None):
+	"""Return GLIDE_KEEP_BONES augmented with any turret/MG/emitter bones declared in the tank's weapon blocks."""
+	bones = set(GLIDE_KEEP_BONES)
+	for w in tankAllWeapons(blk or {}, True):
+		tur = w.get("turret")
+		if isinstance(tur, dict):
+			for key in ("head", "gun", "barrel"):
+				name = tur.get(key)
+				if isinstance(name, str) and name:
+					bones.add(name)
+	return bones
 
 TRACK_R_SUFFIX = "_r"
 GLIDE_KMH = 0.06858 # Glide's speedometer: km/h per unit/s
@@ -44,15 +57,20 @@ def tankSuspension(blk:dict, wheelCount:int = None):
 
 	if isinstance(soff, (list, tuple)) and len(soff) >= 3:
 		s0, s2 = abs(float(soff[0])), abs(float(soff[2]))
-		sagCm = min(max(s0 * 100.0, 5.0), 22.0)
-		bumpCm = min(max(s2 * 100.0, 8.0 if wheeled else 12.0), 35.0)
+		sagCm = min(max(s0 * 100.0, 6.0), 22.0)
+		bumpCm = min(max(s2 * 100.0, 14.0), 35.0)
 	else:
 		sagCm = REST_COMPRESSION / VERTEX_SCALE * 100.0
 		bumpCm = BUMP_TRAVEL / VERTEX_SCALE * 100.0
 
 	wc = max(int(wheelCount or (8 if wheeled else 12)), 1)
 	comp = float(susp.get("dampeningCompressionRatio") or 0.0)
-	dampingPct = min(max(round(comp * sqrt(wc) * 100.0, 1), 15.0), 85.0) if comp > 0 else DEFAULT_DAMPING_PCT
+	relax = float(susp.get("dampeningRelaxationRatio") or 0.0)
+	if comp > 0 or relax > 0:
+		eff = (0.4 * comp + 0.6 * relax) if (comp > 0 and relax > 0) else max(comp, relax)
+		dampingPct = min(max(round(eff * sqrt(wc) * 45.0 + 25.0, 1), 35.0), 85.0)
+	else:
+		dampingPct = DEFAULT_DAMPING_PCT
 
 	return round(sagCm, 1), round(bumpCm, 1), dampingPct
 
@@ -119,6 +137,21 @@ def steering(blk:dict):
 	nodes = susp.get("steeringNodes") or {}
 
 	return {k: (str(nodes.get(k, "")), float(v)) for k, v in (susp.get("steeringDeflection") or {}).items() if k.startswith("wheel_") and float(v)}
+
+def steeringSpeed(blk:dict):
+	"""WT steering deflection speed (rad/s-like response factor) from VehiclePhys.suspension.steeringDeflection."""
+	susp = ((blk or {}).get("VehiclePhys") or {}).get("suspension") or {}
+	sd = susp.get("steeringDeflection") or {}
+	spd = float(sd.get("steeringSpd") or 0.0)
+	return spd if spd > 0 else 1.2
+
+def drivenWheels(blk:dict):
+	"""Optional {wheel mesh/bone name: bool} from VehiclePhys.suspension.driven, or None when all wheels are driven."""
+	susp = ((blk or {}).get("VehiclePhys") or {}).get("suspension") or {}
+	driven = susp.get("driven")
+	if isinstance(driven, dict) and driven:
+		return {str(k): bool(v) for k, v in driven.items()}
+	return None
 
 def hiddenNodes(blk:dict, upgraded:bool = True):
 	"""Model nodes War Thunder hides for this modification state. Both armor kits are in the model on top of each other,
@@ -273,9 +306,12 @@ def gamePos(node):
 	return (node.wtm[0][3] * VERTEX_SCALE, node.wtm[2][3] * VERTEX_SCALE, node.wtm[1][3] * VERTEX_SCALE)
 
 def tankMassCenter(blk:dict, skeleton = None):
-	"""Source-space (x, y, z) center of mass from VehiclePhys.Mass.CenterOfGravity (or road-wheel midpoint fallback)."""
+	"""Source-space (x, y, z) center of mass from VehiclePhys.Mass.CenterOfGravity (or road-wheel midpoint fallback).
+	Clamps CoG safely inside the wheel support polygon and caps CoG height so vehicles without CenterOfGravityClampY
+	(e.g. tall 8x8 IFVs) remain physically stable rather than top-heavy."""
 	mass = ((blk or {}).get("VehiclePhys") or {}).get("Mass") or {}
 	cog = mass.get("CenterOfGravity")
+	wheels = getWheels(skeleton) if skeleton is not None else ()
 
 	if isinstance(cog, (list, tuple)) and len(cog) >= 3:
 		x, y, z = float(cog[0]), float(cog[1]), float(cog[2])
@@ -285,17 +321,64 @@ def tankMassCenter(blk:dict, skeleton = None):
 			y = min(max(y, float(clampY[0])), float(clampY[1]))
 
 		if all(isfinite(v) for v in (x, y, z)):
-			return (x * VERTEX_SCALE, z * VERTEX_SCALE, y * VERTEX_SCALE)
+			sx, sy, sz = x * VERTEX_SCALE, z * VERTEX_SCALE, y * VERTEX_SCALE
 
-	wheels = getWheels(skeleton) if skeleton is not None else ()
+			if wheels:
+				xs = [w[1][0] for w in wheels]
+				ys = [w[1][1] for w in wheels]
+				zs = [w[1][2] for w in wheels]
+				spanX = max(xs) - min(xs)
+				trackW = max(ys) - min(ys)
+				avgZ = sum(zs) / len(zs)
+
+				if spanX > 10.0:
+					sx = min(max(sx, min(xs) + 0.15 * spanX), max(xs) - 0.15 * spanX)
+
+				maxZ = max(avgZ * 1.15, trackW * (0.38 if isWheeled(blk) else 0.45))
+				minZ = max(avgZ * 0.45, 8.0)
+				sz = min(max(sz, minZ), maxZ)
+
+			return (sx, sy, sz)
 
 	if wheels:
 		return (sum(w[1][0] for w in wheels) / len(wheels), 0.0, max(wheels[0][1][2], 5.0))
 
 	return None
 
+def wheelLoadFactors(wheels:list, massCenter):
+	"""Static equilibrium load share per wheel (mean 1.0) so off-center CoG sits level at rest instead of nose-diving or squatting."""
+	n = len(wheels)
+	if n == 0:
+		return []
+	if massCenter is None or n < 2:
+		return [1.0] * n
+
+	xs = [w[1][0] for w in wheels]
+	ys = [w[1][1] for w in wheels]
+	meanX = sum(xs) / n
+	meanY = sum(ys) / n
+	sxx = sum((x - meanX) ** 2 for x in xs)
+	syy = sum((y - meanY) ** 2 for y in ys)
+	dx = massCenter[0] - meanX
+	dy = massCenter[1] - meanY
+
+	factors = []
+	for x, y in zip(xs, ys):
+		f = 1.0
+		if sxx > 1.0:
+			f += n * dx * (x - meanX) / sxx
+		if syy > 1.0:
+			f += n * dy * (y - meanY) / syy
+		factors.append(min(max(f, 0.35), 2.25))
+
+	total = sum(factors)
+	if total > 0:
+		scale = n / total
+		factors = [round(f * scale, 4) for f in factors]
+	return factors
+
 def vec(p):
-	return f"Vector( {p[0]:.1f}, {p[1]:.1f}, {p[2]:.1f} )"
+	return f"Vector({p[0]:.1f}, {p[1]:.1f}, {p[2]:.1f})"
 
 def weapons(blk:dict):
 	w = (blk or {}).get("commonWeapons", {}).get("Weapon")
@@ -369,6 +452,20 @@ def findTankSmoke(blk:dict, skeleton, upgraded:bool = True):
 
 	wb = w["weaponBlk"]
 	rocket = wb["rocket"]
+	rawMaxDist = rocket.get("maxDistance", 0.0)
+	if isinstance(rawMaxDist, (list, tuple)):
+		rawMaxDist = next((float(v) for v in rawMaxDist if float(v) > 0), 0.0)
+	maxDistM = float(rawMaxDist or 0.0)
+	startSpeedM = max(float(rocket.get("startSpeed", 12.0) or 12.0), float(rocket.get("endSpeed", 12.0) or 12.0))
+	activateTime = max(0.2, float(rocket.get("smokeActivateTime", 2.0) or 2.0))
+	explosionEffect = str(rocket.get("explosionEffect") or "")
+	airburst = (0.0 < maxDistM < 100.0) or ("smoke" in explosionEffect.lower() and "explosion" in explosionEffect.lower())
+	burstDistance = maxDistM * VERTEX_SCALE if 0.0 < maxDistM < 100.0 else 0.0
+	if airburst:
+		burstTime = min(maxDistM / max(startSpeedM, 1.0), activateTime) if 0.0 < maxDistM < 100.0 else min(0.85, activateTime)
+		burstTime = max(0.25, round(burstTime, 3))
+	else:
+		burstTime = activateTime
 	return {
 		"weapon": w,
 		"mesh": wb["mesh"],
@@ -376,14 +473,17 @@ def findTankSmoke(blk:dict, skeleton, upgraded:bool = True):
 		"salvo": max(1, int(w.get("salvo", 2) or 2)),
 		"salvoDelay": max(0.1, float(w.get("salvoDelay", 0.5) or 0.5)),
 		"reloadTime": max(1.0, float(wb.get("reloadTime", 8.0) or 8.0)),
-		"speed": max(float(rocket.get("startSpeed", 12.0)), float(rocket.get("endSpeed", 12.0))) * VERTEX_SCALE,
-		"activateTime": max(0.2, float(rocket.get("smokeActivateTime", 2.0) or 2.0)),
+		"speed": startSpeedM * VERTEX_SCALE,
+		"activateTime": activateTime,
+		"burstTime": burstTime,
+		"burstDistance": round(burstDistance, 1),
+		"airburst": airburst,
 		"smokeTime": max(2.0, float(rocket.get("smokeTime", 20.0) or 20.0)),
 		"smokeRadius": max(40.0, float(rocket.get("smokeShellRad", 9.0) or 9.0) * VERTEX_SCALE),
 	}
 
-def loadSmokeGrenade(gameRoot:str, meshName:str):
-	"""Load a WT smoke grenade DynModel from tanks.grp (fallback: any res/*.grp) and cache its textures."""
+def _loadTankAuxDynModel(gameRoot:str, meshName:str, label:str = "auxiliary model"):
+	"""Load a WT ground-vehicle auxiliary DynModel (smoke grenade, tank shell, etc.) from tanks.grp and cache its textures."""
 	from pathlib import Path
 	from parse.gameres import GameResourcePack, GameResDesc
 	from parse.material import DDSx, DDSxTexturePack2, MaterialData
@@ -411,7 +511,7 @@ def loadSmokeGrenade(gameRoot:str, meshName:str):
 		model = wanted.getModel(0)
 		break
 	if model is None:
-		raise ValueError(f"Missing WT smoke grenade model: {meshName}")
+		raise ValueError(f"Missing WT {label}: {meshName}")
 
 	textures = {t for mat in (model.materials or ()) for t in mat.textures}
 	missing = {MaterialData.getTexFileName(t) for t in textures if not AssetCacher.getCachedAsset(DDSx, MaterialData.getTexFileName(t))}
@@ -427,6 +527,588 @@ def loadSmokeGrenade(gameRoot:str, meshName:str):
 	else:
 		cacheHQTextures(gameRoot, textures)
 	return model
+
+def loadSmokeGrenade(gameRoot:str, meshName:str):
+	"""Load a WT smoke grenade DynModel from tanks.grp (fallback: any res/*.grp) and cache its textures."""
+	return _loadTankAuxDynModel(gameRoot, meshName, "smoke grenade model")
+
+SHELL_MODEL_ALIASES = {
+	"tank_bullet_he": "tank_shell_he",
+	"tank_bullet_heat": "tank_shell_heat",
+	"tank_bullet_shrapnel": "tank_shell_shrapnel",
+	"tank_bullet_ball": "tank_shell_ap",
+}
+
+def resolveShellMesh(bullet:dict, calMm:float = 0.0):
+	"""Map a WT bullet block's modelName / bulletType to a native tank_shell_* / ac_* DynModel name."""
+	if not isinstance(bullet, dict):
+		return "tank_shell_ap"
+
+	rawModel = bullet.get("modelName")
+	if isinstance(rawModel, list):
+		rawModel = next((m for m in rawModel if isinstance(m, str) and m), None)
+	if isinstance(rawModel, str) and rawModel:
+		return SHELL_MODEL_ALIASES.get(rawModel, rawModel)
+
+	btype = str(bullet.get("bulletType") or "").lower()
+	isAc = 0.0 < calMm <= 45.0
+	if "apds_fs" in btype or "apfsds" in btype:
+		return "ac_apdsfs" if isAc else "tank_shell_apdsfs_long"
+	if "apds" in btype:
+		return "ac_apds" if isAc else "tank_shell_apds"
+	if "heat_fs" in btype or "heat_mp" in btype:
+		return "tank_shell_heat_fs_w"
+	if "heat" in btype:
+		return "tank_shell_heat"
+	if "hesh" in btype:
+		return "tank_shell_hesh"
+	if "apcr" in btype:
+		return "tank_shell_apcr"
+	if "apcbc" in btype:
+		return "tank_shell_apcbc"
+	if "apbc" in btype:
+		return "tank_shell_apbc"
+	if "he_vt" in btype or "he_frag_radio" in btype:
+		return "ac_he_vt" if isAc else "tank_shell_he_vt"
+	if "he_tf" in btype or "he_frag_dist" in btype:
+		return "tank_shell_he_tf"
+	if "he_frag_fs" in btype:
+		return "tank_shell_he_fs"
+	if btype.startswith("he"):
+		return "ac_he" if isAc else "tank_shell_he"
+	return "ac_ap" if isAc else "tank_shell_ap"
+
+def primaryBullet(weapon:dict, upgraded:bool = True):
+	"""Select the active primary bullet block from a tank cannon weaponBlk (prefers APFSDS mod when upgraded=True)."""
+	wb = (weapon or {}).get("weaponBlk") or {}
+	base = wb.get("bullet")
+	if isinstance(base, list):
+		base = next((b for b in base if isinstance(b, dict)), None)
+
+	if upgraded:
+		bestApfsds = None
+		for k, v in wb.items():
+			if not isinstance(v, dict) or k == "bullet":
+				continue
+			cand = v.get("bullet")
+			if isinstance(cand, list):
+				cand = next((b for b in cand if isinstance(b, dict)), None)
+			if isinstance(cand, dict) and "apds_fs" in str(cand.get("bulletType") or "").lower():
+				if bestApfsds is None or float(cand.get("speed") or 0) > float(bestApfsds.get("speed") or 0):
+					bestApfsds = cand
+		if bestApfsds is not None:
+			return bestApfsds
+
+	return base if isinstance(base, dict) else {}
+
+def resolveBulletIcon(bullet:dict) -> str:
+	"""Map a WT bullet block's iconType / bulletType to a ui/atlases.vromfs.bin gameuiskin/*.avif icon key."""
+	if not isinstance(bullet, dict):
+		return "ap_tank"
+
+	rawIcon = str(bullet.get("iconType") or "").strip().lower()
+	if rawIcon:
+		return rawIcon.replace(".avif", "").replace(".svg", "").split("/")[-1]
+
+	btype = str(bullet.get("bulletType") or "").lower()
+	if "apds_fs" in btype or "apfsds" in btype:
+		return "apdsfs_tank"
+	if "apds" in btype:
+		return "apds_tank"
+	if "heat_fs" in btype or "heat_mp" in btype:
+		return "heat_fs_tank"
+	if "heat" in btype:
+		return "heat_tank"
+	if "hesh" in btype:
+		return "hesh_tank"
+	if "atgm" in btype:
+		return "atgm"
+	if "smoke" in btype:
+		return "smoke_tank"
+	if "shrapnel" in btype:
+		return "shrapnel_dist_fuse_tank" if "dist" in btype else "shrapnel_tank"
+	if "he_frag_base" in btype:
+		return "he_frag_base_fuse_tank"
+	if btype.startswith("he"):
+		return "he_frag_tank"
+	if "apcr" in btype:
+		return "apcr_tank"
+	if "aphebc" in btype:
+		return "aphebc_tank"
+	if "aphe" in btype:
+		return "aphe_tank"
+	if "apcbc" in btype:
+		return "apcbc_tank"
+	if "apbc" in btype:
+		return "apbc_tank"
+	if "apc" in btype:
+		return "apc_tank"
+	if "sapbc" in btype:
+		return "sapbc_tank"
+	if "sap" in btype:
+		return "sap_tank"
+	return "ap_tank"
+
+
+def _shellTypeTag(btype:str) -> str:
+	bt = (btype or "").lower()
+	if "apds_fs" in bt or "apfsds" in bt:
+		return "APDS-FS"
+	if "apds" in bt:
+		return "APDS"
+	if "heat_mp" in bt:
+		return "HEAT-MP"
+	if "heat_fs" in bt:
+		return "HEAT-FS"
+	if "heat" in bt:
+		return "HEAT"
+	if "hesh" in bt:
+		return "HESH"
+	if "he_frag_radio" in bt or "he_vt" in bt:
+		return "HE-VT"
+	if "he_frag_dist" in bt or "he_tf" in bt:
+		return "HE-TF"
+	if "he_frag_fs" in bt:
+		return "HE-FS"
+	if "he_i_t" in bt:
+		return "HEI-T"
+	if "he_or" in bt:
+		return "HE-OR"
+	if bt.startswith("he"):
+		return "HE"
+	if "apcr" in bt:
+		return "APCR"
+	if "aphebc" in bt:
+		return "APHEBC"
+	if "aphe" in bt:
+		return "APHE"
+	if "apcbc" in bt:
+		return "APCBC"
+	if "apbc" in bt:
+		return "APBC"
+	if "apc" in bt:
+		return "APC"
+	if "smoke" in bt:
+		return "Smoke"
+	if "shrapnel" in bt:
+		return "Shrapnel"
+	return "AP"
+
+
+def _shellRoleBucket(btype:str) -> str:
+	bt = (btype or "").lower()
+	if "apds_fs" in bt or "apfsds" in bt or "apds" in bt or "apcr" in bt:
+		return "sabot"
+	if "heat" in bt:
+		return "heat"
+	if "hesh" in bt:
+		return "hesh"
+	if "he_vt" in bt or "radio_fuse" in bt or "dist_fuse" in bt or "he_tf" in bt:
+		return "he_fuze"
+	if bt.startswith("he"):
+		return "he"
+	if "smoke" in bt:
+		return "smoke"
+	return "ap"
+
+
+def formatShellName(bullet:dict, calMm:float = 0.0) -> str:
+	"""Format a WT bulletName + bulletType into a clean HUD weapon label (e.g. 'MK258 (APDS-FS)')."""
+	raw = str((bullet or {}).get("bulletName") or "").strip()
+	tag = _shellTypeTag(str((bullet or {}).get("bulletType") or ""))
+	if not raw:
+		return f"{calMm:.0f}mm {tag}" if calMm > 0 else tag
+
+	# Strip leading caliber prefix like "30mm_" or "125mm_"
+	cleaned = re.sub(r"^\d+(?:[._]\d+)?mm[_\-\s]*", "", raw, flags = re.I)
+	# Normalize "mk_266" -> "MK266", "dm_11" -> "DM11", "dtc10_125" -> "DTC10-125"
+	cleaned = re.sub(r"\b(mk|dm|bm|of|bk|br|pb|ap|he|m)_(\d+)", r"\1\2", cleaned, flags = re.I)
+	cleaned = cleaned.replace("_", "-").strip("-").upper()
+	if not cleaned:
+		return f"{calMm:.0f}mm {tag}" if calMm > 0 else tag
+	return f"{cleaned} ({tag})"
+
+
+def _buildShellEntry(w:dict, wb:dict, bullet:dict, blk:dict, options:dict = None, key:str = "default") -> dict:
+	rawCal = float(bullet.get("caliber") or 0.0)
+	calMm = rawCal * 1000.0 if 0.0 < rawCal < 1.0 else (rawCal if rawCal >= 1.0 else caliber(w))
+	if calMm <= 0.0:
+		calMm = 105.0
+
+	shotFreq = float(w.get("shotFreq") or wb.get("shotFreq") or 0.5)
+	fireDelay = 1.0 / max(shotFreq, 0.05)
+	cartridge = int(wb.get("bulletsCartridge") or 0)
+	isAutocannon = shotFreq >= 1.0 and cartridge > 1
+	maxAmmo = cartridge if isAutocannon else 0
+	reloadDelay = max(1.0, float(wb.get("reloadTime") or 8.0)) if isAutocannon else 0.0
+
+	speedMs = float(bullet.get("speed") or 900.0)
+	speed = min(max(speedMs * VERTEX_SCALE, 4000.0), 45000.0)
+	gravity = 9.81 * VERTEX_SCALE
+	shellMass = float(bullet.get("mass") or max(0.00018 * (calMm ** 2.3), 0.15))
+	explosiveMass = float(bullet.get("explosiveMass") or 0.0)
+
+	btype = str(bullet.get("bulletType") or "").lower()
+	isKinetic = explosiveMass <= 0.001 and not any(k in btype for k in ("he", "heat", "hesh", "shrapnel", "smoke", "atgm", "missile"))
+	isSmallBlast = (not isKinetic) and (explosiveMass < 0.5 or calMm <= 45.0)
+	impactScale = min(max(calMm / 60.0, 0.5), 2.5)
+
+	if calMm <= 45.0:
+		damage = min(max(round(calMm * 3.0 + explosiveMass * 400.0), 45), 220)
+		blastRadius = 0 if isKinetic else min(max(round(calMm * 2.5 + explosiveMass * 800.0), 50), 180)
+	else:
+		damage = min(max(round(200.0 + calMm * 3.0 + explosiveMass * 60.0), 320), 950)
+		blastRadius = 0 if isKinetic else min(max(round(140.0 + calMm * 1.2 + explosiveMass * 35.0), 180), 480)
+
+	phys = (blk or {}).get("VehiclePhys") or {}
+	wtMass = float((phys.get("Mass") or {}).get("TakeOff") or (blk or {}).get("mass") or (options or {}).get("mass") or 30000.0)
+	# Include propellant gas impulse alongside projectile momentum so sub-caliber APFSDS still feels punchy
+	effMass = shellMass + 0.0004 * (calMm ** 2)
+	recoilForce = min(max(effMass * speedMs / max(wtMass, 5000.0) * VERTEX_SCALE * 2.2, 2.0), 90.0)
+
+	rawRecoil = float(w.get("recoilOffset") or 0.0)
+	barrelRecoil = min(max(rawRecoil * VERTEX_SCALE if rawRecoil > 0 else calMm * 0.10, 1.5), 18.0)
+	muzzleScale = min(max(calMm / 105.0, 0.35), 1.5)
+	viewPunch = min(max(recoilForce / 140.0, 0.04), 0.35)
+
+	if "apds_fs" in btype or "apds" in btype:
+		smokeColor = (210, 210, 200)
+	elif "heat" in btype:
+		smokeColor = (210, 145, 70)
+	elif btype.startswith("he"):
+		smokeColor = (140, 130, 120)
+	else:
+		smokeColor = (120, 120, 120)
+
+	return {
+		"key": key,
+		"name": formatShellName(bullet, calMm),
+		"icon": resolveBulletIcon(bullet),
+		"mesh": resolveShellMesh(bullet, calMm),
+		"bulletType": btype,
+		"isKinetic": isKinetic,
+		"isSmallBlast": isSmallBlast,
+		"impactScale": round(impactScale, 2),
+		"caliberMm": round(calMm, 1),
+		"fireDelay": round(fireDelay, 3),
+		"isAutocannon": isAutocannon,
+		"maxAmmo": maxAmmo,
+		"reloadDelay": round(reloadDelay, 1),
+		"speed": round(speed, 1),
+		"gravity": round(gravity, 1),
+		"damage": int(damage),
+		"blastRadius": int(blastRadius),
+		"recoilForce": round(recoilForce, 1),
+		"barrelRecoil": round(barrelRecoil, 2),
+		"muzzleScale": round(muzzleScale, 2),
+		"viewPunch": round(viewPunch, 3),
+		"smokeColor": smokeColor,
+	}
+
+
+def tankAmmoTypes(blk:dict, options:dict = None, upgraded:bool = True, maxTypes:int = 4) -> list[dict]:
+	"""Extract distinct selectable WT main cannon ammo types (e.g. CM34 MK258 APDS-FS + MK266 HEI-T)."""
+	w = firstWeapon(blk)
+	wb = w.get("weaponBlk") or {}
+	mods = set(((blk or {}).get("modifications") or {}).keys())
+
+	candidates = []
+
+	def pickBullet(val):
+		if isinstance(val, list):
+			return next((b for b in val if isinstance(b, dict)), None)
+		return val if isinstance(val, dict) else None
+
+	baseBullet = pickBullet(wb.get("bullet"))
+	if baseBullet:
+		candidates.append(("bullet", baseBullet, False))
+
+	if upgraded:
+		for k, v in wb.items():
+			if not isinstance(v, dict) or k == "bullet":
+				continue
+			# Only include ammo sets unlocked by this vehicle's modifications (or all sets if blk has no modifications block)
+			if mods and (k not in mods) and (f"{k}_ammo_pack" not in mods):
+				continue
+			cand = pickBullet(v.get("bullet"))
+			if not isinstance(cand, dict):
+				continue
+			btype = str(cand.get("bulletType") or "").lower()
+			if not cand.get("speed") or "practice" in btype or "atgm" in btype or "missile" in btype:
+				continue
+			candidates.append((k, cand, True))
+
+	if not candidates:
+		return [_buildShellEntry(w, wb, {}, blk, options, key = "default")]
+
+	# Keep the best round per distinct tactical role (preferring upgraded rounds, APFSDS over APDS, higher speed/filler)
+	bestByBucket = {}
+	bucketOrder = []
+
+	def score(entry):
+		_, b, isMod = entry
+		bt = str(b.get("bulletType") or "").lower()
+		s = 10000.0 if isMod else 0.0
+		if "apds_fs" in bt:
+			s += 5000.0
+		spd = float(b.get("speed") or 0.0)
+		massB = float(b.get("mass") or 1.0)
+		s += spd + massB * spd * 0.15 + float(b.get("explosiveMass") or 0.0) * 500.0
+		return s
+
+	for cand in candidates:
+		btype = str(cand[1].get("bulletType") or "").lower()
+		if "practice" in btype:
+			continue
+		bucket = _shellRoleBucket(btype)
+		if bucket not in bestByBucket:
+			bestByBucket[bucket] = cand
+			bucketOrder.append(bucket)
+		elif score(cand) > score(bestByBucket[bucket]):
+			bestByBucket[bucket] = cand
+
+	if not bestByBucket:
+		return [_buildShellEntry(w, wb, baseBullet or {}, blk, options, key = "bullet")]
+
+	# Prefer primary kinetic/sabot first, then HEAT, then HE/HE-fuze, then AP/other
+	priority = {"sabot": 0, "ap": 1, "heat": 2, "hesh": 3, "he": 4, "he_fuze": 5, "smoke": 6}
+	orderedBuckets = sorted(bucketOrder, key = lambda bk: (priority.get(bk, 9), bucketOrder.index(bk)))
+	out = []
+	seenNames = set()
+	for bk in orderedBuckets:
+		k, b, _ = bestByBucket[bk]
+		entry = _buildShellEntry(w, wb, b, blk, options, key = k)
+		if entry["name"] in seenNames:
+			continue
+		seenNames.add(entry["name"])
+		out.append(entry)
+		if len(out) >= maxTypes:
+			break
+	return out or [_buildShellEntry(w, wb, baseBullet or {}, blk, options, key = "bullet")]
+
+
+def exportWeaponIcons(gameRoot:str, addonDir:str, iconKeys:list[str], vtfCmd:str = None) -> dict[str, str]:
+	"""Extract WT gameuiskin/*.avif icons from ui/atlases.vromfs.bin, pad to 128x128 RGBA, and convert to VTF+VMT."""
+	if not gameRoot or not iconKeys:
+		return {}
+	atlasPath = path.join(gameRoot, "ui", "atlases.vromfs.bin")
+	if not path.isfile(atlasPath):
+		return {}
+
+	from io import BytesIO
+	import tempfile
+	from PIL import Image
+	from util.vtf import detectVtfCmd, convertImageToVtf
+
+	vtfBin = detectVtfCmd(vtfCmd or "")
+	if not path.isfile(vtfBin):
+		return {}
+
+	try:
+		archive = VROMFS(atlasPath)
+	except Exception as e:
+		log.log(f"WT UI icon archive unreadable: {e}", 2)
+		return {}
+
+	matDir = path.join(addonDir, "materials", "wt_icons")
+	exported = {}
+	uniqueKeys = []
+	for k in iconKeys:
+		clean = re.sub(r"[^a-z0-9_]", "_", str(k or "").lower()).strip("_")
+		if clean and clean not in uniqueKeys:
+			uniqueKeys.append(clean)
+
+	with tempfile.TemporaryDirectory() as tmpDir:
+		for key in uniqueKeys:
+			arcEntry = f"gameuiskin/{key}.avif"
+			if arcEntry not in archive.files:
+				continue
+			try:
+				raw = archive.read(arcEntry)
+				with Image.open(BytesIO(raw)) as im:
+					rgba = im.convert("RGBA")
+					rgba.thumbnail((112, 112), Image.LANCZOS)
+					canvas = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+					canvas.paste(rgba, ((128 - rgba.width) // 2, (128 - rgba.height) // 2), rgba)
+				makedirs(matDir, exist_ok = True)
+				pngPath = path.join(tmpDir, f"{key}.png")
+				canvas.save(pngPath)
+				convertImageToVtf(vtfBin, pngPath, matDir, uiIcon = True)
+				vmtPath = path.join(matDir, f"{key}.vmt")
+				with open(vmtPath, "w", encoding = "utf-8") as f:
+					f.write(
+						'"UnlitGeneric"\n'
+						'{\n'
+						f'\t"$basetexture" "wt_icons/{key}"\n'
+						'\t"$translucent" 1\n'
+						'\t"$vertexcolor" 1\n'
+						'\t"$vertexalpha" 1\n'
+						'\t"$nolod" 1\n'
+						'\t"$ignorez" 1\n'
+						'}\n'
+					)
+				exported[key] = f"wt_icons/{key}"
+			except Exception as e:
+				log.log(f"Skipping WT weapon icon {key}: {e}", 2)
+	return exported
+
+
+def tankCannonStats(blk:dict, options:dict = None, upgraded:bool = True):
+	"""Extract universal WT main cannon ballistics, blast, recoil, and shell model metadata (primary round)."""
+	return tankAmmoTypes(blk, options = options, upgraded = upgraded)[0]
+
+def prepareTankShell(blk:dict, model, gameRoot:str, upgraded:bool = True):
+	"""Load WT cannon shell DynModel(s) for all selectable ammo types and attach their renamed materials."""
+	from copy import deepcopy
+	if not gameRoot or not blk:
+		return None
+	ammoList = tankAmmoTypes(blk, upgraded = upgraded)
+	stats = dict(ammoList[0])
+	meshModels = {}
+	matMap = {}
+	clonedMats = []
+	seenMats = set()
+
+	for entry in ammoList:
+		meshName = entry["mesh"]
+		if meshName in meshModels:
+			continue
+		try:
+			shellModel = _loadTankAuxDynModel(gameRoot, meshName, "tank shell model")
+		except Exception as e:
+			if not meshModels:
+				raise
+			log.log(f"Secondary shell model {meshName} skipped: {e}", 2)
+			continue
+		meshModels[meshName] = shellModel
+		for mat in (shellModel.materials or ()):
+			old = mat.getName()
+			new = f"shell_{old}" if not old.startswith("shell_") else old
+			matMap[old] = new
+			if new not in seenMats:
+				m = deepcopy(mat)
+				m.setName(new)
+				clonedMats.append(m)
+				seenMats.add(new)
+
+	if clonedMats:
+		model.appendMaterials(clonedMats)
+	primaryMesh = stats["mesh"]
+	stats["shellModel"] = meshModels[primaryMesh]
+	stats["shellModels"] = meshModels
+	stats["ammoTypes"] = ammoList
+	stats["matMap"] = matMap
+	return stats
+
+def _compileSingleShellMesh(qcPath, baseModel:str, cdMat:str, shellName:str, mdlPath:str, src, matMap:dict, calMm:float):
+	"""Compile one WT shell DynModel into an oriented +X-forward SMD/QC pair."""
+	from parse.realres import Model
+
+	allVerts = []
+	for o in src:
+		b = src.skeleton.getNodeByName(o.name) if src.skeleton and not o.skinned else None
+		for face in o.faces:
+			for v in face:
+				allVerts.append(src.getVertex(v, scale = False, parentBone = b))
+	if not allVerts:
+		raise ValueError(f"Empty WT shell model: {shellName}")
+
+	spans = [max(v[i] for v in allVerts) - min(v[i] for v in allVerts) for i in range(3)]
+	majorAxis = spans.index(max(spans))
+	# Scale shell to true caliber in METERS (outModel.getSMD() applies VERTEX_SCALE once when writing SMD)
+	calM = max(float(calMm or 105.0) / 1000.0, 0.020)
+	minorSpan = max(min(s for i, s in enumerate(spans) if i != majorAxis), 1e-4)
+	scaleFactor = calM / minorSpan
+	center = [(max(v[i] for v in allVerts) + min(v[i] for v in allVerts)) * 0.5 for i in range(3)]
+	# Check tapered nose end along majorAxis so the pointed tip always faces +X
+	majLo = min(v[majorAxis] for v in allVerts)
+	majHi = max(v[majorAxis] for v in allVerts)
+	majSpan = max(majHi - majLo, 1e-4)
+	otherAxes = [i for i in range(3) if i != majorAxis]
+	radAt = lambda v: sqrt((v[otherAxes[0]] - center[otherAxes[0]]) ** 2 + (v[otherAxes[1]] - center[otherAxes[1]]) ** 2)
+	rLo = max((radAt(v) for v in allVerts if v[majorAxis] <= majLo + 0.15 * majSpan), default = 0.0)
+	rHi = max((radAt(v) for v in allVerts if v[majorAxis] >= majHi - 0.15 * majSpan), default = 0.0)
+	noseSign = -1.0 if rHi > rLo * 1.15 else 1.0
+
+	def orient(pt):
+		px, py, pz = (pt[0] - center[0]) * scaleFactor, (pt[1] - center[1]) * scaleFactor, (pt[2] - center[2]) * scaleFactor
+		if majorAxis == 1:
+			ox, oy, oz = py, -px, pz
+		elif majorAxis == 2:
+			ox, oy, oz = pz, py, -px
+		else:
+			ox, oy, oz = px, py, pz
+		return (ox * noseSign, oy, oz * noseSign)
+
+	outModel = Model(shellName)
+	for o in src:
+		b = src.skeleton.getNodeByName(o.name) if src.skeleton and not o.skinned else None
+		obj = outModel.newObject(o.name)
+		for start, mat in o.materials.items():
+			obj.appendMaterial(matMap.get(mat, mat), start)
+		idxMap = {}
+		for face in o.faces:
+			for v in face:
+				if v not in idxMap:
+					idxMap[v] = outModel.vertCnt
+					rawPt = src.getVertex(v, scale = False, parentBone = b)
+					outModel.appendVerts([orient(rawPt)], [src.getUV(v)], scale = False)
+			obj.appendFace(tuple(idxMap[v] for v in face))
+
+	smdText = "version 1\nnodes\n0 \"root\" -1\nend\nskeleton\ntime 0\n0 0 0 0 0 0 0\nend\n" + "\n".join(s.getString() for s in outModel.getSMD(dontSplit = True))
+	(qcPath.parent / f"{shellName}.smd").write_text(smdText)
+	shellMass = round(max(0.5, calM * 120.0), 1)
+	shellQC = qcPath.parent / f"{shellName}.qc"
+	shellQC.write_text(
+		f'$upaxis Y\n$origin 0 0 0 -90\n$modelname "{mdlPath}"\n{cdMat}\n'
+		f'$body studio "{shellName}.smd"\n$sequence idle "{shellName}.smd"\n'
+		f'$collisionmodel "{shellName}.smd"\n{{\n\t$mass {shellMass}\n}}\n'
+	)
+	return (shellQC, shellName)
+
+
+def compileShellModel(qcPath, shell:dict):
+	"""Generate flying cannon shell model(s) (<stem>_shell.qc + any secondary ammo shell QCs) oriented +X forward."""
+	from pathlib import Path
+
+	qcPath = Path(qcPath)
+	qcText = qcPath.read_text()
+	modelMatch = re.search(r'\$modelname\s+"([^"]+)\.mdl"', qcText)
+	cdMatMatch = re.search(r'^\$cdmaterials\s+.+$', qcText, re.M)
+	if not modelMatch or not cdMatMatch:
+		raise ValueError(f"Invalid tank QC for shell compilation: {qcPath}")
+
+	baseModel = modelMatch[1]
+	cdMat = cdMatMatch[0]
+	stem = qcPath.stem
+	matMap = shell.get("matMap", {})
+	calMm = float(shell.get("caliberMm") or 105.0)
+
+	meshModels = shell.get("shellModels") or {shell.get("mesh", "primary"): shell["shellModel"]}
+	primaryMesh = shell.get("mesh", next(iter(meshModels)))
+	targets = []
+	projModels = {}
+
+	# Primary shell keeps the classic <stem>_shell.mdl name; additional distinct meshes get <stem>_shell_<mesh>.mdl
+	primaryName = f"{stem}_shell"
+	primaryMdl = f"{baseModel}_shell.mdl"
+	targets.append(_compileSingleShellMesh(qcPath, baseModel, cdMat, primaryName, primaryMdl, meshModels[primaryMesh], matMap, calMm))
+	projModels[primaryMesh] = f"models/{primaryMdl}"
+
+	for meshName, src in meshModels.items():
+		if meshName == primaryMesh:
+			continue
+		safeMesh = re.sub(r"[^a-z0-9_]", "_", meshName.lower())
+		secName = f"{stem}_shell_{safeMesh}"
+		secMdl = f"{baseModel}_shell_{safeMesh}.mdl"
+		targets.append(_compileSingleShellMesh(qcPath, baseModel, cdMat, secName, secMdl, src, matMap, calMm))
+		projModels[meshName] = f"models/{secMdl}"
+
+	shell["projModel"] = projModels[primaryMesh]
+	shell["projModels"] = projModels
+	for entry in shell.get("ammoTypes") or ():
+		entry["projModel"] = projModels.get(entry.get("mesh"), shell["projModel"])
+	return targets
 
 def prepareTankSmoke(blk:dict, model, gameRoot:str, upgraded:bool = True):
 	"""Prepare smoke launcher metadata and attach grenade materials to `model` for VMT/VTF export."""
@@ -531,8 +1213,10 @@ def compileSmokeModels(qcPath, skeleton, smoke:dict):
 	rackIdle = f"{rackName}_idle.smd"
 	(qcPath.parent / rackIdle).write_text(rackSke)
 	rackQC = qcPath.parent / f"{rackName}.qc"
+	bonemergeLines = "".join(f'$bonemerge "{b}"\n' for b in sorted(rackKeep))
 	rackQC.write_text(
 		f'$upaxis Y\n$origin 0 0 0 -90\n$modelname "{baseModel}_smoke_rack.mdl"\n{cdMat}\n'
+		+ bonemergeLines
 		+ "\n".join(bodygroupLines)
 		+ f'\n$sequence "idle" "{rackIdle}" loop\n'
 	)
@@ -678,8 +1362,15 @@ def exportSounds(gameRoot:str, blk:dict, outDir:str, upgraded:bool = True):
 
 	roles["cannon"] = render("cannon", WEAPON_PARAMS, variants = 3)
 	reload = next(iter(render("reload")), None)
-	# WT starts the reload sound `time` seconds before the gun is ready
-	roles["reload"] = reload and (reload, max(cannonReload(firstWeapon(blk)) - reloadLength, 0.0))
+	# WT starts the reload sound `time` seconds before the gun (or autocannon belt) is ready
+	mainWep = firstWeapon(blk)
+	mainWb = mainWep.get("weaponBlk") or {}
+	cartridge = int(mainWb.get("bulletsCartridge", 0) or 0)
+	if cartridge > 1 and float(mainWb.get("reloadTime") or 0) > 0:
+		reloadCycle = float(mainWb["reloadTime"])
+	else:
+		reloadCycle = cannonReload(mainWep)
+	roles["reload"] = reload and (reload, max(reloadCycle - reloadLength, 0.0))
 
 	for role in ("coaxial", "machinegun"):
 		roles[role] = (render(role, WEAPON_PARAMS, variants = 6), None)
@@ -703,21 +1394,71 @@ def getWheels(skeleton):
 	return wheels
 
 def gearbox(blk:dict, options:dict):
-	"""(forward gear ratios first to top, reverse ratio, top gear wheel force at full power in N or None) from the blk.
-	War Thunder: speed per gear = max rpm / (ratio * main * side gear) * wheel circumference, so ratios only need scaling by the differential;
-	at the redline the engine delivers its rated power, force = power / speed."""
+	"""(fwdGears, revGears, topForce, engineSpec) from WT's VehiclePhys.
+	Preserves ALL WT forward and reverse gear ratios (uniformly scaled only if any exceeds Glide.MAX_GEAR_RATIO = 20),
+	true MinRPM/MaxRPM, WT quadratic torque curve (non-CVT), and true power-to-weight scaling when wtMass > 50t."""
 	phys = (blk or {}).get("VehiclePhys", {}) or {}
-	ratios = ((phys.get("mechanics") or {}).get("gearRatios") or {}).get("ratio") or []
-	gears = sorted((min(r, 20) for r in ratios if r > 0), reverse = True) or [3.0] # Glide.MAX_GEAR_RATIO
-	# reverse keeps the user's reverse speed
-	revRatio = min(gears[-1] * options["maxFwdSpeed"] / max(options["maxRevSpeed"], 1), 20)
-	engine = phys.get("engine") or {}
-	hp = engine.get("horsePowers")
-	force = float(hp) * 745.7 / (options["maxFwdSpeed"] / 3.6) if hp else None
-	# constant power from max rpm down to min rpm: torque rises by their ratio (gas turbines, diesels less so but same model)
-	torqueRise = min(max(float(engine.get("maxRPM", 1)) / float(engine.get("minRPM", 1) or 1), 1.0), 3.0)
+	mech = phys.get("mechanics") or {}
+	ratios = [float(r) for r in ((mech.get("gearRatios") or {}).get("ratio") or [])]
 
-	return gears, revRatio, force, torqueRise
+	fwdGears = sorted((r for r in ratios if r > 0), reverse = True) or [3.0]
+	revGears = sorted((-r for r in ratios if r < 0), reverse = True)
+
+	# Keep exact user reverse speed if blk has no reverse gears or user customized maxRevSpeed away from blk kinematics
+	topFwd = fwdGears[-1]
+	targetTopRev = topFwd * options["maxFwdSpeed"] / max(options["maxRevSpeed"], 1.0)
+	if not revGears:
+		revGears = [targetTopRev]
+	else:
+		_, blkRevKmh = tankGearSpeeds(blk)
+		if blkRevKmh is None or abs(float(options["maxRevSpeed"]) - blkRevKmh) > 0.5:
+			scaleRev = targetTopRev / max(revGears[-1], 1e-4)
+			revGears = [r * scaleRev for r in revGears]
+
+	# Uniformly scale ALL ratios if any gear exceeds Glide's MAX_GEAR_RATIO (20.0) so inter-gear spacing stays exact
+	maxRatio = max(fwdGears + revGears)
+	ratioScale = 20.0 / maxRatio if maxRatio > 20.0 else 1.0
+	if ratioScale < 1.0:
+		fwdGears = [r * ratioScale for r in fwdGears]
+		revGears = [r * ratioScale for r in revGears]
+
+	engine = phys.get("engine") or {}
+	minRPM = min(max(float(engine.get("minRPM") or 750.0), 400.0), 3000.0)
+	maxRPM = min(max(float(engine.get("maxRPM") or 2600.0), max(minRPM + 400.0, 1200.0)), 8000.0)
+	rpmTau = min(max(float(engine.get("rpmTau") or 1.5), 0.3), 5.0)
+
+	rawTorq = engine.get("torqFormula")
+	if isinstance(rawTorq, (list, tuple)) and len(rawTorq) >= 3:
+		torqFormula = (float(rawTorq[0]), float(rawTorq[1]), float(rawTorq[2]))
+	elif str(engine.get("type") or "").lower() == "gasturbine":
+		torqFormula = (-0.144, -0.819, 1.963)
+	else:
+		# Universal WT diesel/piston torque curve: peaks ~1.11x at 71% RPM, 1.00x at redline, dips smoothly toward idle
+		torqFormula = (-1.30, 1.85, 0.45)
+
+	hp = engine.get("horsePowers")
+	wtMass = float((phys.get("Mass") or {}).get("TakeOff") or (blk or {}).get("mass") or options.get("mass") or 20000.0)
+	clampedMass = min(float(options.get("mass", wtMass)), 50000.0)
+	massRatio = clampedMass / max(wtMass, 1.0) if wtMass > 50000.0 else 1.0
+	force = float(hp) * 745.7 / (options["maxFwdSpeed"] / 3.6) * massRatio if hp else None
+
+	isAuto = str(mech.get("type") or "").lower() == "auto" or len(fwdGears) >= 7 or str(engine.get("type") or "").lower() == "gasturbine"
+	shiftTime = 0.08 if isAuto else 0.14
+	rawNeutral = float(mech.get("neutralGearRatio") or 0.0)
+	neutralRatio = min(rawNeutral * ratioScale, 20.0) if rawNeutral > 0 else fwdGears[0]
+
+	engineSpec = {
+		"minRPM": round(minRPM, 1),
+		"maxRPM": round(maxRPM, 1),
+		"rpmTau": round(rpmTau, 2),
+		"torqFormula": torqFormula,
+		"shiftTime": shiftTime,
+		"neutralRatio": round(neutralRatio, 2),
+		"wtMass": wtMass,
+		"ratioScale": ratioScale,
+	}
+
+	return fwdGears, revGears, force, engineSpec
 
 def spinBone(wheelBone):
 	"""Bone to spin for a bone_wheel_*: its wheel mesh node when kept (the track follows bone_wheel_* itself)"""
@@ -745,9 +1486,9 @@ def caliber(w:dict):
 
 def engineLayers(engine:list, soundDir:str):
 	"""stream:AddLayer lines from exportSounds' engine layers (controllers come from the WT FMOD event)"""
-	fmt = lambda c: f'{{ "{c[0]}", {c[1]:.3f}, {c[2]:.3f}, "{c[3]}", {c[4]:.3f}, {c[5]:.3f} }}'
+	fmt = lambda c: f'{{"{c[0]}", {c[1]:.3f}, {c[2]:.3f}, "{c[3]}", {c[4]:.3f}, {c[5]:.3f}}}'
 
-	return [f'        stream:AddLayer( "{stem}", "{soundDir}/{stem}.wav", {{ {", ".join(map(fmt, ctrl))} }} )' for stem, ctrl in engine]
+	return [f'        stream:AddLayer("{stem}", "{soundDir}/{stem}.wav", {{{", ".join(map(fmt, ctrl))}}})' for stem, ctrl in engine]
 
 def turretLimits(weapon:dict, turretTilt:float = 0.0):
 	"""Return (yawMin, yawMax, pitchMin, pitchMax, limitsTable) in WT degrees (yaw clamped to [-180, 180], +yaw right)."""
@@ -767,13 +1508,32 @@ def turretLimits(weapon:dict, turretTilt:float = 0.0):
 
 	return float(yaw[0]), float(yaw[1]), float(pitch[0]), float(pitch[1]), table
 
-def generateLua(className:str, printName:str, modelPath:str, skeleton, blk:dict, tracks:dict = None, options:dict = None, sounds:dict = None, manualYaw:float = MANUAL_TRAVERSE, smoke:dict = None):
+def _resolveMuzzleNode(skeleton, weapon:dict, barrel, gun):
+	"""Find the actual muzzle-flash emitter node (handles emtr_gun_flame, emtr_gun_flame_01, etc.)."""
 	node = skeleton.getNodeByName
+	emtrName = (weapon or {}).get("emitter")
+	if isinstance(emtrName, str) and emtrName.startswith("emtr_"):
+		found = node(emtrName)
+		if found is not None:
+			return found
+	for candidate in ("emtr_gun_flame", "emtr_gun_flame_01"):
+		found = node(candidate)
+		if found is not None:
+			return found
+	# Fall back to any emtr_gun_flame* node in the skeleton (e.g. emtr_gun_flame_02)
+	for n in skeleton.getNodes():
+		if n.name.startswith("emtr_gun_flame"):
+			return n
+	return barrel or gun
+
+def generateLua(className:str, printName:str, modelPath:str, skeleton, blk:dict, tracks:dict = None, options:dict = None, sounds:dict = None, manualYaw:float = MANUAL_TRAVERSE, smoke:dict = None, shell:dict = None, weaponIcons:dict = None):
+	node = skeleton.getNodeByName
+	weapon = firstWeapon(blk)
 	turret = node("bone_turret")
 	gun = node("bone_gun")
-	muzzle = node("emtr_gun_flame") or node("bone_gun_barrel")
+	barrel = node("bone_gun_barrel")
+	muzzle = _resolveMuzzleNode(skeleton, weapon, barrel, gun)
 	driver = node("bone_camera_driver")
-	weapon = firstWeapon(blk)
 	turretTilt = degrees(atan2(turret.wtm[0][1], turret.wtm[0][0])) if turret is not None else 0.0
 	gunTilt = degrees(atan2(gun.wtm[0][1], gun.wtm[0][0])) if gun is not None else 0.0
 	# tilted turret rings (Soviet/Chinese MBTs) raise the gun over the rear deck when rotated 180 deg
@@ -782,40 +1542,77 @@ def generateLua(className:str, printName:str, modelPath:str, skeleton, blk:dict,
 	yawConstrained = wtYawMin > -179.9 or wtYawMax < 179.9
 	wheels = getWheels(skeleton)
 	options = {**defaultOptions(blk, skeleton), **(options or {})}
-	mass = min(float(options["mass"]), 50000)
-	massScale = mass / 20000 # base_glide_tank is tuned for its 20000 kg default
+	upgraded = bool(options.get("upgraded", True))
+	mass = min(float(options["mass"]), 50000.0)
+	massScale = mass / 20000.0 # base_glide_tank is tuned for its 20000 kg default
 	wheeled = isWheeled(blk)
 	steer = steering(blk) if wheeled else {}
+	steerSpd = steeringSpeed(blk)
+	drivenMap = drivenWheels(blk) if wheeled else None
 	maxSteer = max((a for _, a in steer.values()), default = 30.0)
-	radius = max(wheels[0][1][2], 5) if wheels else 15
-	gears, revRatio, topForce, torqueRise = gearbox(blk, options)
-	top = gears[-1]
-	mech = ((blk or {}).get("VehiclePhys") or {}).get("mechanics") or {}
-	neutralRatio = min(float(mech.get("neutralGearRatio") or gears[0]), 20.0)
-	# Glide couples engine rpm = wheel rpm * gear * differential * 60 / tau (sic), so the redline (6000) in top gear caps the speed
-	maxWheelRPM = options["maxFwdSpeed"] / GLIDE_KMH / radius * 60 / (2 * pi)
-	diff = 6000 / (top * maxWheelRPM * 60 / (2 * pi))
-	# total wheel force = engine torque * gear * differential (base_glide_tank's efficiency is 1); force units are GLIDE_WEIGHT per kg-weight
-	# without engine data: base_glide_tank's single gear wheel force, scaled to the mass
-	topForce = topForce * GLIDE_WEIGHT / 9.81 if topForce else 35000 * massScale * 0.75 * 3
+	radius = max(wheels[0][1][2], 5.0) if wheels else 15.0
+
+	fwdGears, revGears, topForce, engSpec = gearbox(blk, options)
+	top = fwdGears[-1]
+	minRPM = engSpec["minRPM"]
+	maxRPM = engSpec["maxRPM"]
+	rpmTau = engSpec["rpmTau"]
+	torqA, torqB, torqC = engSpec["torqFormula"]
+	shiftTime = engSpec["shiftTime"]
+	neutralRatio = engSpec["neutralRatio"]
+
+	# Glide couples engine rpm = wheel rpm * gear * differential * 60 / tau, so redline in top gear caps top speed
+	maxWheelRPM = options["maxFwdSpeed"] / GLIDE_KMH / radius * 60.0 / (2.0 * pi)
+	diff = maxRPM / (top * maxWheelRPM * 60.0 / (2.0 * pi))
+	# total wheel force = engine torque * gear * differential; force units are GLIDE_WEIGHT per kg-weight
+	topForce = topForce * GLIDE_WEIGHT / 9.81 if topForce else 35000.0 * massScale * 0.75 * 3.0
 	maxTorque = topForce / (top * diff * GLIDE_POWER_SPLIT)
 	# Glide's rolling resistance is surface value (0.05 hard .. 0.2 dirt) * speed per wheel, in absolute force units
 	resistScale = mass * GLIDE_WEIGHT * TRACK_ROLLING / (max(len(wheels), 1) * 0.05 * options["maxFwdSpeed"] / GLIDE_KMH)
 	# per wheel forces were calibrated on 6 physics wheels: keep the totals with any wheel count
-	perWheel = 6 / max(len(wheels), 1)
+	perWheel = 6.0 / max(len(wheels), 1)
+
+	# Suspension geometry, damping, and per-wheel static CoG load balance (eliminates nose-heavy/tail-heavy tilt)
 	_, bumpCm, _ = tankSuspension(blk, len(wheels) or None)
 	restComp = max(float(options["suspensionSag"]), 2.0) / 100.0 * VERTEX_SCALE
 	lift = max(bumpCm, 2.0) / 100.0 * VERTEX_SCALE
 	zeta = min(max(float(options["suspensionDamping"]) / 100.0, 0.05), 1.0)
-	# put the wheels where the model has them once the springs settle
 	springStrength = mass * GLIDE_WEIGHT / (max(len(wheels), 1) * restComp)
 	# glide_wheel's 0.015 damper factor cancels Glide's 0.015 force scale, so c_crit = 2 * sqrt((k / 0.015) * m_wheel)
 	springDamper = zeta * 2.0 * sqrt((springStrength / 0.015) * (mass / max(len(wheels), 1)))
+	massCenter = tankMassCenter(blk, skeleton)
+	loadFactors = wheelLoadFactors(wheels, massCenter)
+	wheelMidX = sum(w[1][0] for w in wheels) / len(wheels) if wheels else 0.0
+
+	# Visual travel limits from WT suspensionOffsets so road wheels follow terrain without clipping fenders
+	rawSoff = (((blk or {}).get("VehiclePhys") or {}).get("suspension") or {}).get("suspensionOffsets")
+	if isinstance(rawSoff, (list, tuple)) and len(rawSoff) >= 3:
+		visualDroop = min(max(abs(float(rawSoff[0])) * VERTEX_SCALE * 1.15, restComp * 0.8), restComp * 1.5)
+		visualBump = min(max(abs(float(rawSoff[2])) * VERTEX_SCALE * 1.10, 4.0), lift * 1.05)
+	else:
+		visualDroop = restComp * 1.1
+		visualBump = lift
+
 	suspension = suspensionBones(wheels)
-	turretPos = gamePos(turret) if turret else (0, 0, 50)
-	seatPos = gamePos(driver) if driver else (0, 0, turretPos[2] * 0.5)
+	turretPos = gamePos(turret) if turret else (0.0, 0.0, 50.0)
+	seatPos = gamePos(driver) if driver else (0.0, 0.0, turretPos[2] * 0.5)
+
+	# Cannon & multi-shell stats (merge compiled native shell model paths when available)
+	ammoTypes = [dict(s) for s in tankAmmoTypes(blk, options, upgraded)]
+	if shell:
+		projModels = shell.get("projModels") or {}
+		defaultProj = shell.get("projModel") or ""
+		if shell.get("ammoTypes"):
+			ammoTypes = [dict(s) for s in shell["ammoTypes"]]
+		else:
+			ammoTypes[0].update({k: v for k, v in shell.items() if k in ("projModel", "mesh", "caliberMm", "isKinetic", "isSmallBlast", "impactScale", "speed", "gravity", "damage", "blastRadius", "recoilForce", "barrelRecoil", "muzzleScale", "viewPunch", "smokeColor", "fireDelay", "isAutocannon", "maxAmmo", "reloadDelay", "name", "icon")})
+		for entry in ammoTypes:
+			entry["projModel"] = entry.get("projModel") or projModels.get(entry.get("mesh"), defaultProj)
+	cannon = ammoTypes[0]
+	weaponIcons = weaponIcons or {}
 
 	wheelLines = []
+	wheelDrivenFlags = []
 
 	firstRight = next((k + 1 for k, w in enumerate(wheels) if w[0].startswith("bone_wheel_r_")), 1)
 	# middle unsteered road wheels always point along the hull, so neutral turns spin tracks in opposite directions
@@ -826,6 +1623,12 @@ def generateLua(className:str, printName:str, modelPath:str, skeleton, blk:dict,
 	for k, (name, p, i, cnt, n) in enumerate(wheels):
 		spin = spinBone(n)
 		steerBone, angle = steer.get(spin, ("", 0.0))
+		if drivenMap is not None:
+			isDriven = drivenMap.get(spin, drivenMap.get(name, True))
+		else:
+			isDriven = True
+		wheelDrivenFlags.append("true" if isDriven else "false")
+
 		# wheeled: War Thunder's per wheel deflection; tracked: Glide's skid steer pushes the outer/adjacent road wheels
 		if wheeled:
 			mult = round(angle / maxSteer, 3)
@@ -839,20 +1642,21 @@ def generateLua(className:str, printName:str, modelPath:str, skeleton, blk:dict,
 			mult = -0.5
 		else:
 			mult = 0
-		soundOff = ':SetSoundsEnabled( false )' if (mult == 0 if wheeled else abs(mult) < 1) else ''
-		wheelLines.append(f"        self:CreateWheel( {vec((p[0], p[1], p[2] + lift))}, {{ radius = {max(p[2], 5):.1f}, steerMultiplier = {mult} }} ){soundOff}")
+		soundOff = ":SetSoundsEnabled(false)" if (mult == 0 if wheeled else abs(mult) < 1) else ""
+		wheelLines.append(f"        self:CreateWheel({vec((p[0], p[1], p[2] + lift))}, {{radius = {max(p[2], 5.0):.1f}, steerMultiplier = {mult}}}){soundOff}")
 		# a track rolls all its road wheels and texture with its unsteered middle wheel
 		drive = k + 1 if wheeled else (rightDrive if name.startswith("bone_wheel_r_") else leftDrive)
 		# steering a bone that also spins would turn the axle off the wheel
 		steerBone = steerBone or name
 		angle = angle if steerBone != spin else 0.0
-		wheelBoneLines.append(f'        {{ spin = "{spin}", steer = "{steerBone}", wheel = {drive}, angle = {angle:.1f} }},')
+		wheelBoneLines.append(f'        {{spin = "{spin}", steer = "{steerBone}", wheel = {drive}, angle = {angle:.1f}}},')
 	if not wheeled:
 		spun = {spinBone(w[4]) for w in wheels}
 		for side, drive in (("l", leftDrive), ("r", rightDrive)):
 			for n in skeleton.getNodes():
 				if n.name not in spun and re.fullmatch(f"wheel_{side}_(?:drive|front|back|top)(?:_\\d+)?", n.name):
-					wheelBoneLines.append(f'        {{ spin = "{n.name}", steer = "", wheel = {drive}, angle = 0.0 }},')
+					wheelBoneLines.append(f'        {{spin = "{n.name}", steer = "", wheel = {drive}, angle = 0.0}},')
+
 	cdMaterials = modelPath[:-len(".mdl")]
 	trackLines = []
 
@@ -861,20 +1665,21 @@ def generateLua(className:str, printName:str, modelPath:str, skeleton, blk:dict,
 
 		if mats and vPerUnit and wheelIdx <= len(wheels):
 			# Source flips V (t = 1 - v); wheel spin (degrees) drops as the tank moves forward
-			scale = vPerUnit * pi / 180 * max(wheels[wheelIdx - 1][1][2], 5)
+			scale = vPerUnit * pi / 180.0 * max(wheels[wheelIdx - 1][1][2], 5.0)
 			matList = ", ".join(f'"{cdMaterials}/{m}"' for m in mats)
-			trackLines.append(f"        {{ wheel = {wheelIdx}, scale = {scale:.6f}, materials = {{ {matList} }} }},")
+			trackLines.append(f"        {{wheel = {wheelIdx}, scale = {scale:.6f}, materials = {{{matList}}}}},")
+
 	sounds = sounds or {}
 	soundDir = f"wt/{className}"
 	soundShared, soundClient, soundServer = [], [], []
 
 	def soundScript(name, stems, level, volume = 1.0):
 		waves = ", ".join(f'"){soundDir}/{s}.wav"' for s in stems) # ")" = spatialized
-		soundShared.append(f'sound.Add( {{ name = "{className}.{name}", channel = CHAN_STATIC, volume = {volume}, level = {level}, pitch = {{ 95, 105 }}, sound = {{ {waves} }} }} )')
+		soundShared.append(f'sound.Add({{name = "{className}.{name}", channel = CHAN_STATIC, volume = {volume}, level = {level}, pitch = {{95, 105}}, sound = {{{waves}}}}})')
 		return f"{className}.{name}"
 
 	if sounds.get("engine"):
-		soundClient += ["    function ENT:OnCreateEngineStream( stream )", *engineLayers(sounds["engine"], soundDir), "    end"]
+		soundClient += ["    function ENT:OnCreateEngineStream(stream)", *engineLayers(sounds["engine"], soundDir), "    end"]
 
 	for role, field in (("tracks", "TrackSound"), ("turret", "TurrentMoveSound"), ("turret_manual", "WTTurretManualSound"), ("start", "StartSound"), ("stop", "StoppedSound")):
 		if sounds.get(role):
@@ -886,28 +1691,21 @@ def generateLua(className:str, printName:str, modelPath:str, skeleton, blk:dict,
 	if sounds.get("cannon"):
 		soundServer.append(f'    ENT.TurretFireSound = "{soundScript("Cannon", sounds["cannon"], 140)}"')
 
+	reloadSound = ""
+	reloadSoundDelay = 0.0
 	if sounds.get("reload"):
 		reloadSound = soundScript("Reload", [sounds["reload"][0]], 75)
-		soundServer += [
-			"",
-			"    function ENT:OnWeaponFire( weapon, slotIndex )",
-			"        if slotIndex == 1 and self:WaterLevel() <= 2 and not self.isCannonInsideWall then",
-			f'            timer.Simple( {sounds["reload"][1]:.2f}, function() if IsValid( self ) then self:EmitSound( "{reloadSound}" ) end end )',
-			"        end",
-			"",
-			"        return BaseClass.OnWeaponFire( self, weapon, slotIndex )",
-			"    end",
-		]
+		reloadSoundDelay = float(sounds["reload"][1])
 
 	mgSounds = {g: soundScript(g.capitalize(), sounds[g][0], 100, 0.8) if sounds.get(g, ((), None))[0] else "" for g in ("coaxial", "machinegun")}
 	smokeFireSound = soundScript("SmokeFire", sounds["smoke_fire"], 120, 0.9) if sounds.get("smoke_fire") else ""
 
-	# coaxial MG: second driver weapon, fired along the cannon from its spot on the turret
+	# coaxial MG: driver secondary weapon, fired along the cannon from its spot on the turret
 	coax, aa = machineGun(blk, "coaxial"), machineGun(blk, "machinegun")
 	coaxNode = (node(coax.get("flash", "")) or node(coax.get("emitter", ""))) if coax else None
 	aaYaw = node(aa.get("turret", {}).get("head", "")) if aa else None
 	aaPitch = node(aa.get("turret", {}).get("gun", "")) if aa else None
-	aaFlash = node(aa.get("flash", "")) if aa else None
+	aaFlash = (node(aa.get("flash", "")) or node(aa.get("emitter", ""))) if aa else None
 	gunPivot = gamePos(gun) if gun else turretPos
 	muzzlePos = gamePos(muzzle) if muzzle else (turretPos[0] + 100.0, turretPos[1], turretPos[2])
 	turretReach = hypot(muzzlePos[0] - turretPos[0], muzzlePos[1] - turretPos[1]) + 16.0
@@ -922,121 +1720,152 @@ def generateLua(className:str, printName:str, modelPath:str, skeleton, blk:dict,
 local TurretAngles, BoneTurretAngles
 
 do
-    local ringRt = Matrix()
-    ringRt:SetAngles( Angle( {turretTilt:.3f}, 0, 0 ) )
-    local ringRti = ringRt:GetInverse()
-    local ringB = Matrix()
-    ringB:SetAngles( Angle( 0, 0, 90 ) )
-    local ringBi = ringB:GetInverse()
-    local ringYaw, ringWork, yawAng = Matrix(), Matrix(), Angle()
+    local ring_rt = Matrix()
+    ring_rt:SetAngles(Angle({turretTilt:.3f}, 0, 0))
+    local ring_rti = ring_rt:GetInverse()
+    local ring_b = Matrix()
+    ring_b:SetAngles(Angle(0, 0, 90))
+    local ring_bi = ring_b:GetInverse()
+    local ring_yaw, ring_work, yaw_ang = Matrix(), Matrix(), Angle()
 
     -- Rotate around the tilted turret ring axis in entity space: Rt * Ry(yaw) * Rt^-1
-    function TurretAngles( yaw )
-        yawAng[2] = yaw
-        ringYaw:SetAngles( yawAng )
-        ringWork:Set( ringRt )
-        ringWork:Mul( ringYaw )
-        ringWork:Mul( ringRti )
+    function TurretAngles(yaw)
+        yaw_ang[2] = yaw
+        ring_yaw:SetAngles(yaw_ang)
+        ring_work:Set(ring_rt)
+        ring_work:Mul(ring_yaw)
+        ring_work:Mul(ring_rti)
 
-        return ringWork:GetAngles()
+        return ring_work:GetAngles()
     end
 
     -- Map entity-space ring rotation into bone_turret's Y-up local frame: B^-1 * T(yaw) * B
-    function BoneTurretAngles( yaw )
-        TurretAngles( yaw )
-        ringYaw:Set( ringBi )
-        ringYaw:Mul( ringWork )
-        ringYaw:Mul( ringB )
+    function BoneTurretAngles(yaw)
+        TurretAngles(yaw)
+        ring_yaw:Set(ring_bi)
+        ring_yaw:Mul(ring_work)
+        ring_yaw:Mul(ring_b)
 
-        return ringYaw:GetAngles()
+        return ring_yaw:GetAngles()
     end
 end
 '''
-	fpRotateLine = "    local turretRot = TurretAngles( fpYaw[2] )\n    fpPos:Rotate( turretRot )" if hasTilt else "    fpPos:Rotate( fpYaw )"
+	fpRotateLine = "    local turret_rot = TurretAngles(fp_yaw[2])\n    fp_pos:Rotate(turret_rot)" if hasTilt else "    fp_pos:Rotate(fp_yaw)"
 	firstPerson = [
-		"-- first person from War Thunder's camera tags (bone_camera_gunner turns with the turret, bone_commander_sight_v with the roof MG cupola)",
-		"local fpPos, fpYaw, fpCupola = Vector(), Angle(), Angle()",
+		"-- First person from War Thunder's camera tags (bone_camera_gunner turns with the turret, bone_commander_sight_v with the roof MG cupola)",
+		"local fp_pos, fp_yaw, fp_cupola = Vector(), Angle(), Angle()",
 		"",
-		"function ENT:GetFirstPersonOffset( seatIndex, localEyePos )",
-		"    fpYaw[2] = self.currentTurretAng and self.currentTurretAng[2] or self:GetTurretAngle()[2]",
+		"function ENT:GetFirstPersonOffset(seat_index, local_eye_pos)",
+		"    fp_yaw[2] = self.currentTurretAng and self.currentTurretAng[2] or self:GetTurretAngle()[2]",
 		"",
 	]
 
 	if commanderCam:
 		firstPerson += [
-			"    if seatIndex == 2 then",
+			"    if seat_index == 2 then",
 			"        local mg = self:GetWTMachineGun()",
-			f"        fpPos:Set( {rel(commanderCam, gamePos(aaYaw))} )",
+			f"        fp_pos:Set({rel(commanderCam, gamePos(aaYaw))})",
 			"",
-			"        if IsValid( mg ) then",
-			"            fpCupola[2] = mg:GetLastBodyAngle()[2] - fpYaw[2]",
-			"            fpPos:Rotate( fpCupola )",
+			"        if IsValid(mg) then",
+			"            fp_cupola[2] = mg:GetLastBodyAngle()[2] - fp_yaw[2]",
+			"            fp_pos:Rotate(fp_cupola)",
 			"        end",
 			"",
-			f"        fpPos:Add( {rel(aaYaw, turretPos)} )",
+			f"        fp_pos:Add({rel(aaYaw, turretPos)})",
 			fpRotateLine,
-			"        fpPos:Add( self.TurretOffset )",
+			"        fp_pos:Add(self.TurretOffset)",
 			"",
-			"        return fpPos",
+			"        return fp_pos",
 			"    end",
 			"",
 		]
 
 	firstPerson += [
-		f"    fpPos:Set( {rel(gunnerCam, turretPos) if gunnerCam else 'Vector( 0, 0, 40 )'} )",
+		f"    fp_pos:Set({rel(gunnerCam, turretPos) if gunnerCam else 'Vector(0, 0, 40)'})",
 		fpRotateLine,
-		"    fpPos:Add( self.TurretOffset )",
+		"    fp_pos:Add(self.TurretOffset)",
 		"",
-		"    return fpPos",
+		"    return fp_pos",
 		"end",
 	]
-	weaponLines = [f"        self.weapons[1].FireDelay = {cannonReload(firstWeapon(blk)):.2f} -- WT reload"]
+
+	isSingleShotMulti = (not cannon["isAutocannon"]) and len(ammoTypes) > 1
+	weaponLines = ["        self.wtLoadedShell = 1"]
+	for idx, s in enumerate(ammoTypes, start = 1):
+		if s["isAutocannon"] and s["maxAmmo"] > 0:
+			fDelay, mAmmo, rDelay = s["fireDelay"], s["maxAmmo"], s["reloadDelay"]
+		elif isSingleShotMulti:
+			# Single-shot cannon with selectable ammo: MaxAmmo = 1 drives Glide's reload bar on fire & shell switch
+			fDelay, mAmmo, rDelay = 0.100, 1, s["fireDelay"]
+		else:
+			fDelay, mAmmo, rDelay = s["fireDelay"], 0, 0.0
+
+		if idx == 1:
+			weaponLines += [
+				f"        self.weapons[1].FireDelay = {fDelay:.3f} -- WT fire rate ({s['name']})",
+				"        self.weapons[1].wtShellIndex = 1",
+			]
+			if mAmmo > 0:
+				weaponLines += [
+					f"        self.weapons[1].MaxAmmo = {mAmmo}",
+					f"        self.weapons[1].ammo = {mAmmo}",
+					f"        self.weapons[1].ReloadDelay = {rDelay:.2f}",
+				]
+		else:
+			weaponLines.append(
+				f'        self:CreateWeapon("base", {{FireDelay = {fDelay:.3f}, MaxAmmo = {mAmmo}, ReloadDelay = {rDelay:.2f}, wtShellIndex = {idx}}})'
+			)
 
 	def mgStats(w):
 		wb = w.get("weaponBlk", {})
-		return 1 / max(float(wb.get("shotFreq", 10)), 0.1), int(wb.get("bulletsCartridge", wb.get("bullets", 0)) or 0), float(wb.get("reloadTime", 5)), round(max(caliber(w), 5) * 2.5)
+		return 1.0 / max(float(wb.get("shotFreq", 10)), 0.1), int(wb.get("bulletsCartridge", wb.get("bullets", 0)) or 0), float(wb.get("reloadTime", 5)), round(max(caliber(w), 5) * 2.5)
 
 	if coaxNode:
 		delay, ammo, reload, damage = mgStats(coax)
 		offset = [a - b for a, b in zip(gamePos(coaxNode), gunPivot)] # follows the gun elevation
 		weaponLines += [
 			f"        self.coaxOffset = {vec(offset)}",
-			f'        self:CreateWeapon( "base", {{ FireDelay = {delay:.3f}, MaxAmmo = {ammo}, ReloadDelay = {reload:.1f}, Damage = {damage}, SingleShotSound = "{mgSounds["coaxial"]}", PrimaryAttack = FireCoaxial }} )',
+			f'        self:CreateWeapon("base", {{FireDelay = {delay:.3f}, MaxAmmo = {ammo}, ReloadDelay = {reload:.1f}, Damage = {damage}, SingleShotSound = "{mgSounds["coaxial"]}", PrimaryAttack = FireCoaxial}})',
 		]
 
 	if aaPitch:
 		delay, ammo, reload, damage = mgStats(aa)
 		pitchLimits = aa.get("limits", {}).get("pitch", [-10.0, 60.0])
+		yawAnchorPos = gamePos(aaYaw) if aaYaw else gamePos(aaPitch)
+		pitchAnchorPos = gamePos(aaPitch)
+		mgYawOff = [a - b for a, b in zip(yawAnchorPos, turretPos)]
+		mgPitchOff = [a - b for a, b in zip(pitchAnchorPos, yawAnchorPos)]
 		weaponLines += [
 			"",
-			"        -- seat 2: commander on the roof machine gun",
-			f"        self:CreateSeat( {vec(turretPos)}, Angle( 0, 270, 0 ), Vector( 0, -150, 0 ), true )",
-			f"        self.mgOffset = {vec([a - b for a, b in zip(gamePos(aaPitch), turretPos)])}",
-			"        local mg = Glide.CreateTurret( self, self.TurretOffset + self.mgOffset, Angle() )",
-			f"        mg:SetFireDelay( {delay:.3f} )",
-			f"        mg:SetBulletOffset( {vec([a - b for a, b in zip(gamePos(aaFlash), gamePos(aaPitch))] if aaFlash else (30, 0, 0))} )",
-			f"        mg:SetMinPitch( {-float(pitchLimits[1]):.1f} )",
-			f"        mg:SetMaxPitch( {-float(pitchLimits[0]):.1f} )",
-			f'        mg:SetSingleShotSound( "{mgSounds["machinegun"]}" )',
-			'        mg:SetShootLoopSound( "" )',
+			"        -- Seat 2: commander on the roof machine gun",
+			f"        self:CreateSeat({vec(turretPos)}, Angle(0, 270, 0), Vector(0, -150, 0), true)",
+			f"        self.mgYawOffset = {vec(mgYawOff)}",
+			f"        self.mgPitchOffset = {vec(mgPitchOff)}",
+			"        local mg = Glide.CreateTurret(self, self.TurretOffset + self.mgYawOffset + self.mgPitchOffset, Angle())",
+			f"        mg:SetFireDelay({delay:.3f})",
+			f"        mg:SetBulletOffset({vec([a - b for a, b in zip(gamePos(aaFlash), pitchAnchorPos)] if aaFlash else (30, 0, 0))})",
+			f"        mg:SetMinPitch({-float(pitchLimits[1]):.1f})",
+			f"        mg:SetMaxPitch({-float(pitchLimits[0]):.1f})",
+			f'        mg:SetSingleShotSound("{mgSounds["machinegun"]}")',
+			'        mg:SetShootLoopSound("")',
 			f"        mg.BulletDamage = {damage}",
-			"        Glide.HideEntity( mg, true )",
-			"        Glide.HideEntity( mg:GetGunBody(), true )",
-			"        self:SetWTMachineGun( mg )",
+			"        Glide.HideEntity(mg, true)",
+			"        Glide.HideEntity(mg:GetGunBody(), true)",
+			"        self:SetWTMachineGun(mg)",
 		]
 
 	hasSmoke = bool(smoke and smoke.get("emitters") and smoke.get("projModel") and smoke.get("rackModel"))
-	smokeInfoLine = ""
 	smokeSharedSetup = ""
 	smokeClientSetup = ""
 	smokeClientDraw = ""
 	smokeClientActivate = ""
 	smokeClientCleanup = ""
 	smokeServerSetup = ""
+	smokeThinkBlock = ""
 	if hasSmoke:
-		smokeSlot = 2 if coaxNode else 1
-		smokeSlot += 1
-		smokeInfoLine = f'\nENT.WeaponInfo = {{ [{smokeSlot}] = {{ name = "Smoke Grenades", icon = "glide/icons/shield.png" }} }}'
+		smokeAirburst = bool(smoke.get("airburst", True))
+		smokeBurstTime = float(smoke.get("burstTime", smoke["activateTime"]))
+		smokeBurstDist = float(smoke.get("burstDistance", 0.0))
 		smokeJson = json.dumps({
 			"projModel": smoke["projModel"],
 			"rackModel": smoke["rackModel"],
@@ -1054,263 +1883,729 @@ end
 			"reloadTime": smoke["reloadTime"],
 			"speed": round(smoke["speed"], 1),
 			"activateTime": smoke["activateTime"],
+			"burstTime": round(smokeBurstTime, 3),
+			"burstDistance": round(smokeBurstDist, 1),
+			"airburst": smokeAirburst,
 			"smokeTime": smoke["smokeTime"],
 			"smokeRadius": round(smoke["smokeRadius"], 1),
 		}, separators = (",", ":"))
-		smokeSharedSetup = f"\nlocal SMOKE = util.JSONToTable( [==[{smokeJson}]==] )\n"
+		smokeSharedSetup = f"\nlocal SMOKE = util.JSONToTable([==[{smokeJson}]==])\n"
 		smokeClientSetup = '''
-    local smokeBurstId = 0
+    WTGlide = WTGlide or {}
+    WTGlide.SmokeBursts = WTGlide.SmokeBursts or {}
 
-    net.Receive( "WTGlide.SmokeBurst", function()
+    local function SpawnAirburstBloom(origin, radius)
+        local emitter = ParticleEmitter(origin, false)
+        if not IsValid(emitter) then return end
+
+        for _ = 1, 12 do
+            local dir = VectorRand()
+            dir:Normalize()
+            local p = emitter:Add("particle/smokesprites_000" .. math.random(1, 9), origin + dir * (radius * 0.08))
+
+            if p then
+                p:SetDieTime(math.Rand(4.5, 6.5))
+                p:SetStartAlpha(235)
+                p:SetEndAlpha(0)
+                p:SetStartSize(radius * 0.24)
+                p:SetEndSize(radius * 0.78)
+                p:SetRoll(math.Rand(-3, 3))
+                p:SetRollDelta(math.Rand(-0.6, 0.6))
+                p:SetAirResistance(110)
+                p:SetGravity(Vector(0, 0, -18))
+                p:SetVelocity(dir * math.Rand(radius * 0.7, radius * 1.35))
+                p:SetColor(225, 228, 222)
+                p:SetLighting(true)
+                p:SetCollide(true)
+                p:SetBounce(0.1)
+            end
+        end
+
+        for _ = 1, 8 do
+            local spark = emitter:Add("effects/spark", origin)
+
+            if spark then
+                local dir = VectorRand()
+                dir:Normalize()
+                spark:SetDieTime(math.Rand(0.15, 0.32))
+                spark:SetStartAlpha(255)
+                spark:SetEndAlpha(0)
+                spark:SetStartSize(6)
+                spark:SetEndSize(1)
+                spark:SetStartLength(18)
+                spark:SetEndLength(2)
+                spark:SetAirResistance(60)
+                spark:SetGravity(Vector(0, 0, -280))
+                spark:SetVelocity(dir * math.Rand(140, 320))
+                spark:SetColor(255, 225, 150)
+            end
+        end
+
+        emitter:Finish()
+    end
+
+    net.Receive("WTGlide.SmokeBurst", function()
         local ent = net.ReadEntity()
-        local fallbackPos = net.ReadVector()
+        local origin = net.ReadVector()
         local radius = net.ReadFloat()
         local duration = net.ReadFloat()
-        smokeBurstId = smokeBurstId + 1
-        local id = "WTGlide.Smoke." .. smokeBurstId
-        local ends = CurTime() + duration
-        local lastPos = fallbackPos
+        local is_airburst = net.ReadBool()
+        local now = CurTime()
 
-        timer.Create( id, 0.2, 0, function()
-            if CurTime() > ends then
-                timer.Remove( id )
-                return
+        if is_airburst then
+            SpawnAirburstBloom(origin, radius)
+        end
+
+        local tr = util.TraceLine({
+            start = origin,
+            endpos = origin - Vector(0, 0, radius * 1.4),
+            mask = MASK_SOLID_BRUSHONLY
+        })
+        local floor_z = tr.Hit and (tr.HitPos[3] + radius * 0.22) or (origin[3] - radius * 0.45)
+
+        table.insert(WTGlide.SmokeBursts, {
+            Ent = ent,
+            Pos = origin,
+            FloorZ = floor_z,
+            Radius = radius,
+            Airburst = is_airburst,
+            StartTime = now,
+            EndTime = now + duration,
+            NextEmit = now
+        })
+    end)
+
+    hook.Add("Think", "WTGlide.SmokeCurtainThink", function()
+        local bursts = WTGlide.SmokeBursts
+        local count = #bursts
+        if count == 0 then return end
+
+        local now = CurTime()
+
+        for i = count, 1, -1 do
+            local b = bursts[i]
+
+            if now > b.EndTime then
+                table.remove(bursts, i)
+                continue
             end
 
-            local origin = IsValid( ent ) and ent:GetPos() or lastPos
-            lastPos = origin
+            if now < b.NextEmit then
+                continue
+            end
 
-            local emitter = ParticleEmitter( origin, false )
-            if not IsValid( emitter ) then return end
+            b.NextEmit = now + 0.22
 
-            for _ = 1, 2 do
-                local offset = Vector( math.Rand( -1, 1 ), math.Rand( -1, 1 ), math.Rand( 0, 0.5 ) ) * ( radius * 0.3 )
-                local p = emitter:Add( "particle/smokesprites_000" .. math.random( 1, 9 ), origin + offset )
+            if not b.Airburst and IsValid(b.Ent) then
+                b.Pos = b.Ent:GetPos()
+            end
+
+            local origin = b.Pos
+            local radius = b.Radius
+            local emitter = ParticleEmitter(origin, false)
+            if not IsValid(emitter) then continue end
+
+            local life_frac = Clamp((now - b.StartTime) / Max(b.EndTime - b.StartTime, 0.1), 0, 1)
+            local base_z = b.Airburst and Lerp(Clamp(life_frac * 2.5, 0, 1), origin[3], b.FloorZ) or origin[3]
+            local puff_count = b.Airburst and 3 or 2
+
+            for _ = 1, puff_count do
+                local offset = Vector(math.Rand(-0.55, 0.55) * radius, math.Rand(-0.55, 0.55) * radius, math.Rand(-0.15, 0.45) * radius)
+                local spawn_pos = Vector(origin[1] + offset[1], origin[2] + offset[2], base_z + offset[3])
+                local p = emitter:Add("particle/smokesprites_000" .. math.random(1, 9), spawn_pos)
 
                 if p then
-                    p:SetDieTime( math.Rand( 3.5, 5.5 ) )
-                    p:SetStartAlpha( 170 )
-                    p:SetEndAlpha( 0 )
-                    p:SetStartSize( radius * 0.22 )
-                    p:SetEndSize( radius * 0.62 )
-                    p:SetRoll( math.Rand( -3, 3 ) )
-                    p:SetRollDelta( math.Rand( -0.4, 0.4 ) )
-                    p:SetAirResistance( 80 )
-                    p:SetGravity( Vector( 0, 0, 12 ) )
-                    p:SetVelocity( Vector( math.Rand( -40, 40 ), math.Rand( -40, 40 ), math.Rand( 10, 45 ) ) )
-                    p:SetColor( 215, 220, 215 )
-                    p:SetLighting( true )
-                    p:SetCollide( true )
+                    p:SetDieTime(math.Rand(4.0, 6.0))
+                    p:SetStartAlpha(b.Airburst and 215 or 175)
+                    p:SetEndAlpha(0)
+                    p:SetStartSize(radius * (b.Airburst and 0.34 or 0.22))
+                    p:SetEndSize(radius * (b.Airburst and 0.85 or 0.62))
+                    p:SetRoll(math.Rand(-3, 3))
+                    p:SetRollDelta(math.Rand(-0.35, 0.35))
+                    p:SetAirResistance(85)
+                    p:SetGravity(Vector(0, 0, b.Airburst and -8 or 12))
+                    p:SetVelocity(Vector(math.Rand(-35, 35), math.Rand(-35, 35), b.Airburst and math.Rand(-25, 20) or math.Rand(10, 45)))
+                    p:SetColor(220, 224, 218)
+                    p:SetLighting(true)
+                    p:SetCollide(true)
                 end
             end
 
             emitter:Finish()
-        end )
-    end )'''
-		smokeClientDraw = '''
-        if IsValid( self.wtSmokeRack ) then
-            local fired = self:GetNW2Int( "WTSmokeFired", 0 )
+        end
+    end)'''
+		smokeRackTurretManip = (
+			"self.wtSmokeRack:ManipulateBoneAngles(self.wtSmokeRackTurretBone, BoneTurretAngles(self.currentTurretAng[2]), false)"
+			if hasTilt else
+			"smoke_rack_ang[1] = self.currentTurretAng[2]\n                self.wtSmokeRack:ManipulateBoneAngles(self.wtSmokeRackTurretBone, smoke_rack_ang, false)"
+		)
+		smokeClientDraw = f'''
+        if IsValid(self.wtSmokeRack) then
+            local fired = self:GetNW2Int("WTSmokeFired", 0)
 
-            for _, bg in ipairs( SMOKE.bodygroups ) do
-                self.wtSmokeRack:SetBodygroup( bg[1], fired >= bg[2] and 1 or 0 )
+            for _, bg in ipairs(SMOKE.bodygroups) do
+                self.wtSmokeRack:SetBodygroup(bg[1], fired >= bg[2] and 1 or 0)
             end
 
-            self.wtSmokeRack:SetSkin( self:GetSkin() )
+            self.wtSmokeRack:SetPos(self:GetPos())
+            self.wtSmokeRack:SetAngles(self:GetAngles())
+
+            if self.wtSmokeRackTurretBone and self.currentTurretAng then
+                {smokeRackTurretManip}
+            end
+
+            self.wtSmokeRack:SetSkin(self:GetSkin())
             self.wtSmokeRack:SetupBones()
             self.wtSmokeRack:DrawModel()
         end'''
 		smokeClientActivate = '''
-        if IsValid( self.wtSmokeRack ) then self.wtSmokeRack:Remove() end
-        self.wtSmokeRack = ClientsideModel( SMOKE.rackModel, RENDERGROUP_OPAQUE )
+        if IsValid(self.wtSmokeRack) then self.wtSmokeRack:Remove() end
+        self.wtSmokeRack = ClientsideModel(SMOKE.rackModel, RENDERGROUP_OPAQUE)
 
-        if IsValid( self.wtSmokeRack ) then
-            self.wtSmokeRack:SetParent( self )
-            self.wtSmokeRack:AddEffects( EF_BONEMERGE )
-            self.wtSmokeRack:SetNoDraw( true )
+        if IsValid(self.wtSmokeRack) then
+            self.wtSmokeRack:SetNoDraw(true)
+            self.wtSmokeRack:SetPos(self:GetPos())
+            self.wtSmokeRack:SetAngles(self:GetAngles())
+            self.wtSmokeRackTurretBone = self.wtSmokeRack:LookupBone("bone_turret")
             self.wtSmokeRack:SetupBones()
         end'''
 		smokeClientCleanup = '''
     function ENT:OnDeactivateMisc()
-        BaseClass.OnDeactivateMisc( self )
+        BaseClass.OnDeactivateMisc(self)
 
-        if IsValid( self.wtSmokeRack ) then
+        if IsValid(self.wtSmokeRack) then
             self.wtSmokeRack:Remove()
             self.wtSmokeRack = nil
         end
     end
 
-    function ENT:OnRemove( fullUpdate )
-        if not fullUpdate and IsValid( self.wtSmokeRack ) then
+    function ENT:OnRemove(full_update)
+        if not full_update and IsValid(self.wtSmokeRack) then
             self.wtSmokeRack:Remove()
             self.wtSmokeRack = nil
         end
 
-        return BaseClass.OnRemove( self, fullUpdate )
+        return BaseClass.OnRemove(self, full_update)
     end
 '''
-		smokeRotate = "local turretAng = TurretAngles( vehicle:GetTurretAngle()[2] )" if abs(turretTilt) > 0.01 else "smokeYaw[2] = vehicle:GetTurretAngle()[2]\n        local turretAng = smokeYaw"
-		smokeServerSetup = f'''    util.AddNetworkString( "WTGlide.SmokeBurst" )
-    local smokePos, smokeDir, smokeYaw = Vector(), Vector(), Angle()
+		smokeRotate = "local turret_ang = TurretAngles(vehicle:GetTurretAngle()[2])" if hasTilt else "smoke_yaw[2] = vehicle:GetTurretAngle()[2]\n        local turret_ang = smoke_yaw"
+		smokeServerSetup = f'''    util.AddNetworkString("WTGlide.SmokeBurst")
 
-    local function FireSmoke( weapon )
+    local smoke_pos, smoke_dir, smoke_yaw = Vector(), Vector(), Angle()
+
+    local function DetonateSmokeGrenade(entry)
+        local proj = entry.Proj
+        if entry.HasBurst or not IsValid(proj) then return end
+
+        entry.HasBurst = true
+
+        local burst_pos = proj:GetPos()
+        local is_airburst = SMOKE.airburst
+
+        sound.Play("weapons/smokegrenade/sg_explode.wav", burst_pos, is_airburst and 95 or 85, is_airburst and math.random(112, 126) or 100, 0.9)
+
+        net.Start("WTGlide.SmokeBurst")
+        net.WriteEntity(is_airburst and game.GetWorld() or proj)
+        net.WriteVector(burst_pos)
+        net.WriteFloat(SMOKE.smokeRadius)
+        net.WriteFloat(SMOKE.smokeTime)
+        net.WriteBool(is_airburst)
+        net.Broadcast()
+
+        if is_airburst then
+            local eff = EffectData()
+            eff:SetOrigin(burst_pos)
+            eff:SetScale(0.6)
+            util.Effect("ManhackSparks", eff, true, true)
+            proj:Remove()
+        else
+            entry.RemoveAt = CurTime() + SMOKE.smokeTime
+        end
+    end
+
+    local function FireSmoke(weapon)
         local vehicle = weapon.Vehicle
-        local fired = vehicle:GetNW2Int( "WTSmokeFired", 0 )
-        local count = math.min( SMOKE.salvo, #SMOKE.emitters - fired, weapon.ammo )
+        local fired = vehicle:GetNW2Int("WTSmokeFired", 0)
+        local count = Min(SMOKE.salvo, #SMOKE.emitters - fired, weapon.ammo)
         if count <= 0 then return end
 
-        weapon:TakePrimaryAmmo( count )
-        weapon:SetNextPrimaryFire( CurTime() + weapon.FireDelay )
+        weapon:TakePrimaryAmmo(count)
+        weapon:SetNextPrimaryFire(CurTime() + weapon.FireDelay)
         weapon:ShootEffects()
-        vehicle:SetNW2Int( "WTSmokeFired", fired + count )
+        vehicle:SetNW2Int("WTSmokeFired", fired + count)
 
         local vel = vehicle:GetVelocity()
         local ang = vehicle:GetAngles()
         {smokeRotate}
 
+        vehicle.wtActiveSmoke = vehicle.wtActiveSmoke or {{}}
+
+        local now = CurTime()
+        local burst_dist_sqr = SMOKE.burstDistance > 0 and (SMOKE.burstDistance * SMOKE.burstDistance) or 0
+
         for k = 1, count do
             local e = SMOKE.emitters[fired + k]
-            smokePos:SetUnpacked( e.pos[1], e.pos[2], e.pos[3] )
-            smokeDir:SetUnpacked( e.dir[1], e.dir[2], e.dir[3] )
+            smoke_pos:SetUnpacked(e.pos[1], e.pos[2], e.pos[3])
+            smoke_dir:SetUnpacked(e.dir[1], e.dir[2], e.dir[3])
 
             if e.turret then
-                smokePos:Rotate( turretAng )
-                smokePos:Add( vehicle.TurretOffset )
-                smokeDir:Rotate( turretAng )
+                smoke_pos:Rotate(turret_ang)
+                smoke_pos:Add(vehicle.TurretOffset)
+                smoke_dir:Rotate(turret_ang)
             end
 
-            local pos = vehicle:LocalToWorld( smokePos )
-            smokeDir:Rotate( ang )
-            local dir = Vector( smokeDir )
+            local pos = vehicle:LocalToWorld(smoke_pos)
+            smoke_dir:Rotate(ang)
+            local dir = Vector(smoke_dir)
 
-            local proj = ents.Create( "prop_physics" )
-            if IsValid( proj ) then
-                proj:SetModel( SMOKE.projModel )
-                proj:SetPos( pos )
-                proj:SetAngles( dir:Angle() )
-                proj:SetCollisionGroup( COLLISION_GROUP_PROJECTILE )
-                proj:SetOwner( vehicle )
+            local proj = ents.Create("prop_physics")
+            if IsValid(proj) then
+                proj:SetModel(SMOKE.projModel)
+                proj:SetPos(pos)
+                proj:SetAngles(dir:Angle())
+                proj:SetCollisionGroup(COLLISION_GROUP_PROJECTILE)
+                proj:SetOwner(vehicle)
                 proj:Spawn()
 
-                util.SpriteTrail( proj, 0, Color( 220, 220, 220, 150 ), false, 6, 1, 0.45, 0.14, "trails/smoke" )
+                util.SpriteTrail(proj, 0, Color(225, 225, 220, 170), false, 6, 1, 0.5, 0.14, "trails/smoke")
 
                 local phys = proj:GetPhysicsObject()
-                if IsValid( phys ) then
+                if IsValid(phys) then
                     phys:Wake()
-                    phys:SetVelocityInstantaneous( vel + dir * SMOKE.speed )
-                    phys:AddAngleVelocity( Vector( 0, 120, 0 ) )
+                    phys:SetVelocityInstantaneous(vel + dir * SMOKE.speed)
+                    phys:AddAngleVelocity(Vector(0, 120, 0))
                 end
 
-                timer.Simple( SMOKE.activateTime, function()
-                    if not IsValid( proj ) then return end
+                local entry = {{
+                    Proj = proj,
+                    LaunchPos = pos,
+                    BurstAt = now + SMOKE.burstTime,
+                    BurstDistSqr = burst_dist_sqr,
+                    HasBurst = false,
+                    RemoveAt = now + SMOKE.burstTime + SMOKE.smokeTime
+                }}
 
-                    proj:EmitSound( "weapons/smokegrenade/sg_explode.wav", 85, 100, 0.8 )
+                if SMOKE.airburst then
+                    proj:AddCallback("PhysicsCollide", function()
+                        entry.ImpactTriggered = true
+                    end)
+                end
 
-                    net.Start( "WTGlide.SmokeBurst" )
-                    net.WriteEntity( proj )
-                    net.WriteVector( proj:GetPos() )
-                    net.WriteFloat( SMOKE.smokeRadius )
-                    net.WriteFloat( SMOKE.smokeTime )
-                    net.Broadcast()
-
-                    timer.Simple( SMOKE.smokeTime, function()
-                        if IsValid( proj ) then proj:Remove() end
-                    end )
-                end )
+                table.insert(vehicle.wtActiveSmoke, entry)
             end
         end
     end
 
 '''
+		smokeThinkBlock = '''
+        local active_smoke = self.wtActiveSmoke
+
+        if active_smoke and #active_smoke > 0 then
+            local now = CurTime()
+
+            for i = #active_smoke, 1, -1 do
+                local entry = active_smoke[i]
+                local proj = entry.Proj
+
+                if not IsValid(proj) then
+                    table.remove(active_smoke, i)
+                    continue
+                end
+
+                if not entry.HasBurst then
+                    local dist_hit = SMOKE.airburst and entry.BurstDistSqr > 0 and proj:GetPos():DistToSqr(entry.LaunchPos) >= entry.BurstDistSqr
+
+                    if now >= entry.BurstAt or dist_hit or entry.ImpactTriggered then
+                        DetonateSmokeGrenade(entry)
+                    end
+                elseif now >= entry.RemoveAt then
+                    proj:Remove()
+                    table.remove(active_smoke, i)
+                end
+            end
+        end'''
 		weaponLines += [
 			"",
-			"        self:SetNW2Int( \"WTSmokeFired\", 0 )",
-			f'        self:CreateWeapon( "base", {{ FireDelay = {smoke["salvoDelay"]:.3f}, MaxAmmo = {len(smoke["emitters"])}, ReloadDelay = {smoke["reloadTime"]:.1f}, SingleShotSound = "{smokeFireSound}", PrimaryAttack = FireSmoke }} )',
-			"        local smokeWeapon = self.weapons[self.weaponCount]",
-			"        local smokeReload = smokeWeapon.Reload",
-			"        function smokeWeapon:Reload()",
-			"            smokeReload( self )",
-			"            self.Vehicle:SetNW2Int( \"WTSmokeFired\", 0 )",
+			'        self:SetNW2Int("WTSmokeFired", 0)',
+			f'        self:CreateWeapon("base", {{FireDelay = {smoke["salvoDelay"]:.3f}, MaxAmmo = {len(smoke["emitters"])}, ReloadDelay = {smoke["reloadTime"]:.1f}, SingleShotSound = "{smokeFireSound}", PrimaryAttack = FireSmoke}})',
+			"        local smoke_weapon = self.weapons[self.weaponCount]",
+			"        local smoke_reload = smoke_weapon.Reload",
+			"        function smoke_weapon:Reload()",
+			"            smoke_reload(self)",
+			'            self.Vehicle:SetNW2Int("WTSmokeFired", 0)',
 			"        end",
 		]
 
-	hasTankSecondary = bool(coaxNode or hasSmoke)
+	# Build ENT.WeaponInfo for all slots using Glide's native HUD icons
+	weaponInfoEntries = []
+	slotCursor = 1
+	for s in ammoTypes:
+		safeName = str(s["name"]).replace('"', '\\"')
+		weaponInfoEntries.append(f'    [{slotCursor}] = {{name = "{safeName}", icon = "glide/icons/rocket.png"}}')
+		slotCursor += 1
+	if coaxNode:
+		coaxCal = caliber(coax)
+		coaxLabel = f"{coaxCal:.1f}mm Coaxial MG" if coaxCal > 0 else "Coaxial MG"
+		weaponInfoEntries.append(f'    [{slotCursor}] = {{name = "{coaxLabel}", icon = "glide/icons/bullets.png"}}')
+		slotCursor += 1
+	if hasSmoke:
+		weaponInfoEntries.append(f'    [{slotCursor}] = {{name = "Smoke Grenades", icon = "glide/icons/tank.png"}}')
+	weaponInfoBlock = "\nENT.WeaponInfo = {\n" + ",\n".join(weaponInfoEntries) + "\n}" if weaponInfoEntries else ""
+
+	hasMultiShell = len(ammoTypes) > 1
+	hasTankSecondary = bool(coaxNode or hasSmoke or hasMultiShell)
 	tankActivateWeapon = '''
 
-    function ENT:OnActivateWeapon( weapon, slotIndex )
-        BaseClass.OnActivateWeapon( self, weapon, slotIndex )
+    function ENT:OnActivateWeapon(weapon, slot_index)
+        BaseClass.OnActivateWeapon(self, weapon, slot_index)
         weapon.CrosshairImage = ""
     end''' if hasTankSecondary else ""
-	tankWeaponThink = '''
 
-    -- Glide only thinks the active weapon; finish holstered reloads as well.
-    function ENT:WeaponThink( selfTbl )
-        for index, weapon in ipairs( self.weapons ) do
-            if index ~= self.weaponState.index and weapon.MaxAmmo > 0 and weapon.ammo == 0 and CurTime() > weapon.nextReload then
+	reloadLenSec = max(0.0, (cannon["reloadDelay"] if cannon["isAutocannon"] else cannon["fireDelay"]) - reloadSoundDelay) if reloadSound else -1.0
+	reloadSwitchBlock = f'''
+            local sound_wait = Max(0, delay - {reloadLenSec:.2f})
+            self.wtReloadSoundAt = now + sound_wait''' if reloadSound else ""
+
+	selectWeaponBlock = f'''
+
+    local WT_SHELL_SWAP_GRACE = 0.85
+
+    -- Commit a main-cannon ammo change and begin the full breech/belt reload
+    function ENT:CommitCannonShellSwap(slot_index, weapon)
+        local target_shell = weapon and weapon.wtShellIndex
+        if not target_shell then return end
+
+        self.wtPendingCannonSlot = nil
+        self.wtPendingSwapAt = nil
+
+        if self.wtLoadedShell == target_shell then return end
+
+        self.wtLoadedShell = target_shell
+
+        -- Keep non-loaded cannon slots in clean standby so cycling past them never triggers a phantom reload
+        for _, other in ipairs(self.weapons) do
+            if other ~= weapon and other.wtShellIndex and other.MaxAmmo > 0 then
+                other.ammo = other.MaxAmmo
+                other.isReloading = false
+            end
+        end
+
+        if weapon.MaxAmmo > 0 then
+            local now = CurTime()
+            local delay = Max(weapon.ReloadDelay or 1, 0.5)
+
+            weapon.ammo = 0
+            weapon.isReloading = true
+            weapon.nextReload = now + delay
+            weapon.nextFire = weapon.nextReload
+            self:MarkWeaponDataAsDirty(){reloadSwitchBlock}
+        end
+    end
+
+    -- War Thunder shell switching: cycling past another shell to reach MG/smoke never triggers a reload;
+    -- lingering on a different shell for WT_SHELL_SWAP_GRACE or pulling the trigger commits the swap.
+    function ENT:SelectWeaponIndex(index)
+        BaseClass.SelectWeaponIndex(self, index)
+
+        local active_idx = self:GetWeaponIndex()
+        local new_w = self.weapons and self.weapons[active_idx]
+
+        if new_w and new_w.wtShellIndex and new_w.wtShellIndex ~= self.wtLoadedShell then
+            self.wtPendingCannonSlot = active_idx
+            self.wtPendingSwapAt = CurTime() + WT_SHELL_SWAP_GRACE
+        else
+            self.wtPendingCannonSlot = nil
+            self.wtPendingSwapAt = nil
+        end
+    end''' if hasMultiShell else ""
+
+	pendingSwapCheck = '''        local now = CurTime()
+        local active_idx = self.weaponState and self.weaponState.index or 0
+
+        if self.wtPendingCannonSlot then
+            local pending_w = self.weapons[active_idx]
+
+            if self.wtPendingCannonSlot == active_idx and pending_w and pending_w.wtShellIndex and pending_w.wtShellIndex ~= self.wtLoadedShell then
+                if now >= (self.wtPendingSwapAt or 0) or self:GetInputBool(1, "attack") then
+                    self:CommitCannonShellSwap(active_idx, pending_w)
+                end
+            else
+                self.wtPendingCannonSlot = nil
+                self.wtPendingSwapAt = nil
+            end
+        end
+
+''' if hasMultiShell else "        local now = CurTime()\n\n"
+
+	tankWeaponThink = f'''
+
+    -- Glide only thinks the active weapon; handle deferred shell swaps and finish holstered reloads
+    function ENT:WeaponThink(self_tbl)
+{pendingSwapCheck}        for index, weapon in ipairs(self.weapons) do
+            local is_unloaded_alt = weapon.wtShellIndex and weapon.wtShellIndex ~= self.wtLoadedShell
+
+            if not is_unloaded_alt and index ~= self.weaponState.index and weapon.MaxAmmo > 0 and weapon.ammo == 0 and now > weapon.nextReload then
                 weapon:Reload()
                 weapon.isReloading = false
                 self:MarkWeaponDataAsDirty()
             end
         end
 
-        BaseClass.WeaponThink( self, selfTbl )
+        BaseClass.WeaponThink(self, self_tbl)
     end''' if hasTankSecondary else ""
 
 	rollingLines = [] if wheeled else [
 		"",
-		"        -- tracks: scale Glide's per surface rolling resistance up (also for surfaces it has no entry for)",
-		"        for id, r in pairs( self.surfaceResistance ) do",
+		"        -- Tracks: scale Glide's per-surface rolling resistance up (also for surfaces it has no entry for)",
+		"        for id, r in pairs(self.surfaceResistance) do",
 		f"            self.surfaceResistance[id] = r * {resistScale:.2f}",
 		"        end",
 		"",
-		f"        setmetatable( self.surfaceResistance, {{ __index = function() return {0.05 * resistScale:.3f} end }} )",
+		f"        setmetatable(self.surfaceResistance, {{__index = function() return {0.05 * resistScale:.3f} end}})",
 	]
-	suspensionLines = [f'        {{ bone = "{name}", wheel = {k} }},' for name, k in suspension]
+	suspensionLines = [f'        {{bone = "{name}", wheel = {k}}},' for name, k in suspension]
 	nl = "\n"
-	limitRows = ", ".join(f"{{ {y0:.1f}, {y1:.1f}, {p0:.1f}, {p1:.1f} }}" for y0, y1, p0, p1 in limitsTable)
+	limitRows = ", ".join(f"{{{y0:.1f}, {y1:.1f}, {p0:.1f}, {p1:.1f}}}" for y0, y1, p0, p1 in limitsTable)
 	limitSetup = []
-	if limitsTable or abs(turretTilt) > 0.01:
+	if limitsTable or hasTilt:
 		limitSetup += [
-			f"    local wtYaw = -math.NormalizeAngle( currentAng[2] )",
-			f"    local wtPMin, wtPMax = {wtPitchMin:.1f}, {wtPitchMax:.1f}",
+			"    local wt_yaw = -NormalizeAngle(current_ang[2])",
+			f"    local wt_p_min, wt_p_max = {wtPitchMin:.1f}, {wtPitchMax:.1f}",
 		]
 		if limitsTable:
 			limitSetup += [
-				f"    for _, lim in ipairs( {{ {limitRows} }} ) do",
-				"        if wtYaw >= lim[1] and wtYaw <= lim[2] then wtPMin, wtPMax = lim[3], lim[4]; break end",
+				f"    for _, lim in ipairs({{{limitRows}}}) do",
+				"        if wt_yaw >= lim[1] and wt_yaw <= lim[2] then",
+				"            wt_p_min, wt_p_max = lim[3], lim[4]",
+				"            break",
+				"        end",
 				"    end",
 			]
-		if abs(turretTilt) > 0.01:
-			limitSetup.append(f"    local tilt = {turretTilt:.3f} * math.cos( math.rad( wtYaw ) )")
+		if hasTilt:
+			limitSetup.append(f"    local tilt = {turretTilt:.3f} * math.cos(math.rad(wt_yaw))")
 		else:
 			limitSetup.append("    local tilt = 0")
 		limitSetup += [
-			"    self.PitchAngMax = -wtPMax + tilt",
-			"    self.PitchAngMin = -wtPMin + tilt",
+			"    self.PitchAngMax = -wt_p_max + tilt",
+			"    self.PitchAngMin = -wt_p_min + tilt",
 		]
 	yawClampLines = []
 	if yawConstrained:
 		yawClampLines = [
-			f"    local yawMin, yawMax = {-wtYawMax:.1f}, {-wtYawMin:.1f}",
-			"    local aimYaw = math.NormalizeAngle( self:WorldToLocalAngles( ( ( SERVER and driver:GlideGetAimPos() or Glide.GetCameraAimPos() ) - self:LocalToWorld( self.TurretOffset ) ):Angle() )[2] )",
-			"    if aimYaw < yawMin or aimYaw > yawMax then isAimingAtTarget = false end",
-			"    local curYaw = math.NormalizeAngle( currentAng[2] )",
-			"    ang[2] = math.Clamp( curYaw + math.Clamp( ( math.Clamp( aimYaw, yawMin, yawMax ) - curYaw ) * self.YawAcceleration * 0.01, -self.MaxYawSpeed, self.MaxYawSpeed ) * dt, yawMin, yawMax )",
+			f"    local yaw_min, yaw_max = {-wtYawMax:.1f}, {-wtYawMin:.1f}",
+			"    local aim_pos = SERVER and driver:GlideGetAimPos() or Glide.GetCameraAimPos()",
+			"    local aim_yaw = NormalizeAngle(self:WorldToLocalAngles((aim_pos - self:LocalToWorld(self.TurretOffset)):Angle())[2])",
+			"    if aim_yaw < yaw_min or aim_yaw > yaw_max then is_aiming_at_target = false end",
+			"    local cur_yaw = NormalizeAngle(current_ang[2])",
+			"    ang[2] = Clamp(cur_yaw + Clamp((Clamp(aim_yaw, yaw_min, yaw_max) - cur_yaw) * self.YawAcceleration * 0.01, -self.MaxYawSpeed, self.MaxYawSpeed) * dt, yaw_min, yaw_max)",
 		]
 
 	limitBlock = (nl + nl.join(limitSetup) + nl) if limitSetup else ""
 	yawClampBlock = (nl + nl.join(yawClampLines) + nl) if yawClampLines else ""
-	mgRotateLine = "        mgPos:Rotate( TurretAngles( self:GetTurretAngle()[2] ) )" if hasTilt else "        yawAng[2] = self:GetTurretAngle()[2]\n        mgPos:Rotate( yawAng )"
-	gunPitchExpr = f"turretAng[1] - {turretTilt:.3f} * math.cos( math.rad( turretAng[2] ) )" if hasTilt else "turretAng[1]"
-	gunYawRotate = "        gunPos:Rotate( TurretAngles( turretAng[2] ) )" if hasTilt else "        turretYaw[2] = turretAng[2]\n        gunPos:Rotate( turretYaw )"
+	mgRotateLine = "        mg_pos:Rotate(TurretAngles(self:GetTurretAngle()[2]))" if hasTilt else "        yaw_ang[2] = self:GetTurretAngle()[2]\n        mg_pos:Rotate(yaw_ang)"
+	gunPitchExpr = f"turret_ang[1] - {turretTilt:.3f} * math.cos(math.rad(turret_ang[2]))" if hasTilt else "turret_ang[1]"
+	gunYawRotate = "        gun_pos:Rotate(TurretAngles(turret_ang[2]))" if hasTilt else "        turret_yaw[2] = turret_ang[2]\n        gun_pos:Rotate(turret_yaw)"
 	turretBoneManip = (
-		"    self:ManipulateBoneAngles( self.turretBone, BoneTurretAngles( turretAng[2] ), false )"
+		"    self:ManipulateBoneAngles(self.turretBone, BoneTurretAngles(turret_ang[2]), false)"
 		if hasTilt else
-		"    -- bones are Y-up (studiomdl $upaxis Y): yaw is around bone Y (pitch slot), elevation around bone Z (yaw slot)\n"
-		"    ang[1] = turretAng[2]\n"
+		"    -- Bones are Y-up (studiomdl $upaxis Y): yaw is around bone Y (pitch slot), elevation around bone Z (yaw slot)\n"
+		"    ang[1] = turret_ang[2]\n"
 		"    ang[2] = 0\n"
 		"    ang[3] = 0\n\n"
-		"    self:ManipulateBoneAngles( self.turretBone, ang, false )"
+		"    self:ManipulateBoneAngles(self.turretBone, ang, false)"
 	)
+
+	# Build WT gear list: multi-reverse [-M..-1], neutral [0], multi-forward [1..N]
+	gearLines = []
+	for idx in range(len(revGears), 0, -1):
+		r = revGears[idx - 1]
+		spdKmh = options["maxFwdSpeed"] * top / r
+		gearLines.append(f"        [{-idx}] = {r:.3f}, -- R{idx} ({spdKmh:.0f} km/h)")
+	gearLines.append("        [0] = 0,")
+	for k, g in enumerate(fwdGears):
+		spdKmh = options["maxFwdSpeed"] * top / g
+		gearLines.append(f"        [{k + 1}] = {g:.3f}, -- {spdKmh:.0f} km/h")
+
+	# Steering cone & lateral grip tuning for WT handling feel
+	steerMaxSpeed = max(options["maxFwdSpeed"] / GLIDE_KMH * (0.90 if wheeled else 0.85), 900.0 if wheeled else 500.0)
+	steerChangeRate = min(max(steerSpd * (4.5 if wheeled else 3.5), 4.0), 12.0)
+	steerMaxAngle = 0.30 if wheeled else 0.45
+	counterSteer = 0.35 if wheeled else 0.0
+	flywheelMass = round(min(max(55.0 * rpmTau, 30.0), 160.0), 1)
+	poweredYawSpeed = float(weapon.get("speedYaw", 50.0) or 50.0)
+	poweredPitchSpeed = float(weapon.get("speedPitch", 40.0) or 40.0)
+	manualPitchSpeed = manualYaw * poweredPitchSpeed / max(poweredYawSpeed, 1.0)
+	recoilRecover = round(min(max(cannon["fireDelay"] * 0.45, 0.14), 0.42), 3)
+	shellModel = cannon.get("projModel") or ""
+	smokeColorVec = f"Vector({cannon['smokeColor'][0]}, {cannon['smokeColor'][1]}, {cannon['smokeColor'][2]})"
+
+	shellTableRows = []
+	for s in ammoTypes:
+		sModel = str(s.get("projModel") or "")
+		sCol = s["smokeColor"]
+		sName = str(s["name"]).replace('"', '\\"')
+		sRec = min(max(s["fireDelay"] * 0.65, 0.14), 0.75)
+		shellTableRows.append(
+			f'    {{\n'
+			f'        Name = "{sName}",\n'
+			f'        Model = "{sModel}",\n'
+			f'        IsKinetic = {"true" if s["isKinetic"] else "false"},\n'
+			f'        SmallBlast = {"true" if s["isSmallBlast"] else "false"},\n'
+			f'        ImpactScale = {s["impactScale"]:.2f},\n'
+			f'        Speed = {s["speed"]:.1f},\n'
+			f'        Gravity = {s["gravity"]:.1f},\n'
+			f'        Damage = {s["damage"]},\n'
+			f'        BlastRadius = {s["blastRadius"]},\n'
+			f'        RecoilForce = {s["recoilForce"]:.1f},\n'
+			f'        MuzzleScale = {s["muzzleScale"]:.2f},\n'
+			f'        ViewPunch = {s["viewPunch"]:.3f},\n'
+			f'        SmokeColor = Vector({sCol[0]}, {sCol[1]}, {sCol[2]}),\n'
+			f'        BarrelRecoil = {s["barrelRecoil"]:.2f},\n'
+			f'        RecoilRecover = {sRec:.3f}\n'
+			f'    }}'
+		)
+	wtShellsLua = "local WT_SHELLS = {\n" + ",\n".join(shellTableRows) + "\n}\nlocal WT_SHELL = WT_SHELLS[1]"
+
+	projectileTrailPatch = '''
+    -- Patch Glide's glide_projectile prototype Think so WT tank shell smoke never clips backwards through barrel/turret
+    WTGlide = WTGlide or {}
+
+    if (WTGlide.ProjectileTrailVer or 0) < 2 then
+        WTGlide.ProjectileTrailVer = 2
+
+        local PROJ_SMOKE_MAT = "particle/smokesprites_000"
+
+        local function wt_proj_think(proj)
+            local owner = proj:GetOwner()
+            local start_pos = proj:GetNW2Vector("WTMuzzlePos")
+            local has_muzzle = start_pos:LengthSqr() > 1
+            local is_wt = has_muzzle or (IsValid(owner) and owner.WTGlideTank)
+
+            if not is_wt then
+                -- Defer the first few frames while SetOwner / NW2 replicate so tick-0 shells never fire Glide's 240u back-smoke
+                if not IsValid(owner) and (CurTime() - proj:GetCreationTime()) < 0.15 then
+                    proj:SetNextClientThink(CurTime() + 0.01)
+
+                    return true
+                end
+
+                local orig = WTGlide.OrigProjThink
+                if orig then
+                    return orig(proj)
+                end
+
+                return false
+            end
+
+            if proj:WaterLevel() > 0 then
+                return false
+            end
+
+            local model = proj:GetModel()
+
+            if model ~= proj.lastModel then
+                proj:UpdateModelRenderMultiply()
+            end
+
+            local pos = proj:GetPos()
+
+            if not has_muzzle then
+                if not proj.wtStartPos then
+                    proj.wtStartPos = pos
+                    proj:SetNextClientThink(CurTime() + 0.02)
+
+                    return true
+                end
+
+                start_pos = proj.wtStartPos
+            else
+                proj.wtStartPos = start_pos
+            end
+
+            local fwd = proj:GetForward()
+            local fwd_dist = (pos - start_pos):Dot(fwd)
+
+            -- Only draw a thin downrange vapor trail strictly > 84 units ahead of the muzzle
+            if fwd_dist > 120 then
+                local max_back = Min(fwd_dist - 84, 100)
+                local step = max_back / 3
+
+                if step > 10 then
+                    local emitter = ParticleEmitter(pos, false)
+
+                    if IsValid(emitter) then
+                        local col = proj:GetSmokeColor()
+                        local r = Clamp(col[1], 0, 255)
+                        local g = Clamp(col[2], 0, 255)
+                        local b = Clamp(col[3], 0, 255)
+
+                        for i = 1, 3 do
+                            local p = emitter:Add(PROJ_SMOKE_MAT .. math.random(1, 9), pos - fwd * (i * step))
+
+                            if p then
+                                p:SetDieTime(math.Rand(0.16, 0.34))
+                                p:SetStartAlpha(36)
+                                p:SetEndAlpha(0)
+                                p:SetStartSize(math.Rand(2.5, 4.5))
+                                p:SetEndSize(math.Rand(10, 18))
+                                p:SetRoll(math.Rand(-1, 1))
+                                p:SetRollDelta(math.Rand(-3, 3))
+                                p:SetAirResistance(160)
+                                p:SetVelocity(VectorRand() * math.Rand(-20, 20))
+                                p:SetColor(r, g, b)
+                            end
+                        end
+
+                        emitter:Finish()
+                    end
+                end
+            end
+
+            proj:SetNextClientThink(CurTime() + 0.02)
+
+            return true
+        end
+
+        local function patch_glide_projectile()
+            local stored = scripted_ents.GetStored("glide_projectile")
+            if not (stored and stored.t) then return end
+
+            if not WTGlide.OrigProjThink and stored.t.Think ~= wt_proj_think then
+                WTGlide.OrigProjThink = stored.t.Think
+            end
+
+            stored.t.Think = wt_proj_think
+        end
+
+        patch_glide_projectile()
+        hook.Add("InitPostEntity", "WTGlide.ProjectileTrailInit", patch_glide_projectile)
+        hook.Add("OnEntityCreated", "WTGlide.ProjectileTrail", function(ent)
+            if not IsValid(ent) or ent:GetClass() ~= "glide_projectile" then return end
+
+            patch_glide_projectile()
+            ent.Think = wt_proj_think
+        end)
+    end'''
+
+	reloadSoundCheck = ""
+	if reloadSound:
+		reloadSoundCheck = f'''
+        if self.wtReloadSoundAt and CurTime() >= self.wtReloadSoundAt then
+            self.wtReloadSoundAt = nil
+            self:EmitSound("{reloadSound}")
+        end'''
+
+	reloadScheduleLine = ""
+	if reloadSound:
+		if cannon["isAutocannon"] and cannon["maxAmmo"] > 0:
+			reloadScheduleLine = f'''
+        if weapon.MaxAmmo == 0 or (weapon.ammo or 0) <= 1 then
+            self.wtReloadSoundAt = CurTime() + {reloadSoundDelay:.2f}
+        end'''
+		else:
+			reloadScheduleLine = f"\n        self.wtReloadSoundAt = CurTime() + {reloadSoundDelay:.2f}"
+	wheelLoadsLiteral = ", ".join(f"{f:.4f}" for f in loadFactors)
+	wheelDrivenLiteral = ", ".join(wheelDrivenFlags)
 
 	return f'''AddCSLuaFile()
 
@@ -1320,7 +2615,8 @@ ENT.Base = "base_glide_tank"
 ENT.PrintName = "{printName}"
 
 ENT.GlideCategory = "War Thunder"
-ENT.ChassisModel = "{modelPath}"{smokeInfoLine}
+ENT.WTGlideTank = true
+ENT.ChassisModel = "{modelPath}"{weaponInfoBlock}
 
 ENT.CanSwitchHeadlights = false
 ENT.CanSwitchTurnSignals = false
@@ -1329,74 +2625,88 @@ ENT.ChassisMass = {mass:.0f}
 ENT.TurretOffset = {vec(turretPos)}
 ENT.PitchAngMax = {-wtPitchMax + turretTilt:.2f}
 ENT.PitchAngMin = {-wtPitchMin + turretTilt:.2f}
-ENT.MaxYawSpeed = {float(weapon.get("speedYaw", 50)):.1f}
--- turning in place uses the raw engine torque, which is scaled down for the differential below
-ENT.TurnInPlaceTorqueMultiplier = {35000 * massScale * 3 / maxTorque:.2f}
+ENT.MaxYawSpeed = {poweredYawSpeed:.1f}
+ENT.TurretDamage = {cannon["damage"]}
+ENT.TurretBlastRadius = {cannon["blastRadius"]}
+ENT.TurretRecoilForce = {cannon["recoilForce"]:.1f}
+-- Turning in place uses the raw engine torque, scaled for differential ratio below
+ENT.TurnInPlaceTorqueMultiplier = {35000.0 * massScale * 3.0 / maxTorque:.2f}
 
-DEFINE_BASECLASS( "base_glide_tank" )
+DEFINE_BASECLASS("base_glide_tank")
+
+local CurTime = CurTime
+local IsValid = IsValid
+local Clamp = math.Clamp
+local Abs = math.abs
+local Max = math.max
+local Min = math.min
+local NormalizeAngle = math.NormalizeAngle
+
+{wtShellsLua}
 
 function ENT:GetGears()
     return {{
-        [-1] = {revRatio:.2f}, -- Reverse ({options["maxRevSpeed"]:.0f} km/h)
-        [0] = 0,
-{nl.join(f"        [{k + 1}] = {g:.2f}, -- {options['maxFwdSpeed'] * top / g:.0f} km/h" for k, g in enumerate(gears))}
+{nl.join(gearLines)}
     }}
 end
 
--- Glide's spawn menu only lists categories registered here
-list.Set( "GlideCategories", "War Thunder", {{ name = "War Thunder", icon = "glide/icons/tank.png" }} )
-
-function ENT:SetupDataTables()
-    BaseClass.SetupDataTables( self )
-    self:NetworkVar( "Entity", "WTMachineGun" )
+function ENT:IsReversing()
+    return self:GetGear() < 0
 end
 
--- original War Thunder sounds
+-- Glide's spawn menu only lists categories registered here
+list.Set("GlideCategories", "War Thunder", {{name = "War Thunder", icon = "glide/icons/tank.png"}})
+
+function ENT:SetupDataTables()
+    BaseClass.SetupDataTables(self)
+    self:NetworkVar("Entity", "WTMachineGun")
+end
+
+-- Original War Thunder sounds
 {nl.join(soundShared)}
 {smokeSharedSetup}{turretRingSetup}
 {nl.join(firstPerson)}
 
--- War Thunder: without engine power the turret drive is hand-cranked (realistic broken-drive speed)
+-- War Thunder: real turret yaw & pitch rates; without engine power the drive falls back to hand-crank speed
 ENT.WTManualYawSpeed = {manualYaw:.1f}
-ENT.WTManualPitchSpeed = {manualYaw * float(weapon.get("speedPitch", 40)) / max(float(weapon.get("speedYaw", 50)), 1):.1f}
-local POWERED_YAW_SPEED = ENT.MaxYawSpeed
+ENT.WTManualPitchSpeed = {manualPitchSpeed:.1f}
+local POWERED_YAW_SPEED = {poweredYawSpeed:.1f}
+local POWERED_PITCH_SPEED = {poweredPitchSpeed:.1f}
 
-function ENT:UpdateTurret( driver, dt, currentAng )
+function ENT:UpdateTurret(driver, dt, current_ang)
     local powered = self:GetEngineState() == 2
-    local lastPitch = currentAng[1]
+    local last_pitch = current_ang[1]
 
     self.MaxYawSpeed = powered and POWERED_YAW_SPEED or self.WTManualYawSpeed{limitBlock}
 
-    local ang, isAimingAtTarget = BaseClass.UpdateTurret( self, driver, dt, currentAng ){yawClampBlock}
+    local ang, is_aiming_at_target = BaseClass.UpdateTurret(self, driver, dt, current_ang){yawClampBlock}
 
-    if not powered then
-        local step = self.WTManualPitchSpeed * dt
-        ang[1] = lastPitch + math.Clamp( math.NormalizeAngle( ang[1] - lastPitch ), -step, step )
-    end
+    local pitch_speed = powered and POWERED_PITCH_SPEED or self.WTManualPitchSpeed
+    local pitch_step = pitch_speed * dt
+    ang[1] = last_pitch + Clamp(NormalizeAngle(ang[1] - last_pitch), -pitch_step, pitch_step)
+    ang[1] = Clamp(ang[1], self.PitchAngMax, self.PitchAngMin)
 
-    ang[1] = math.Clamp( ang[1], self.PitchAngMax, self.PitchAngMin )
-
-    return ang, isAimingAtTarget
+    return ang, is_aiming_at_target
 end
 
 if CLIENT then
-    ENT.CameraOffset = Vector( -450, 0, {turretPos[2] + 120:.1f} )
+    ENT.CameraOffset = Vector(-450, 0, {turretPos[2] + 120.0:.1f})
     ENT.WTHideCrew = true
-{nl.join(soundClient)}{smokeClientSetup}{tankActivateWeapon}
+{nl.join(soundClient)}{projectileTrailPatch}{smokeClientSetup}{tankActivateWeapon}
 
     function ENT:OnPostInitialize()
-        BaseClass.OnPostInitialize( self )
+        BaseClass.OnPostInitialize(self)
 
         local mins, maxs = self:GetModelBounds()
-        mins[1] = math.min( mins[1], {turretPos[0] - turretReach:.0f} )
-        mins[2] = math.min( mins[2], {turretPos[1] - turretReach:.0f} )
-        mins[3] = math.min( mins[3], -32 )
-        maxs[1] = math.max( maxs[1], {turretPos[0] + turretReach:.0f} )
-        maxs[2] = math.max( maxs[2], {turretPos[1] + turretReach:.0f} )
-        self:SetRenderBounds( mins, maxs )
+        mins[1] = Min(mins[1], {turretPos[0] - turretReach:.0f})
+        mins[2] = Min(mins[2], {turretPos[1] - turretReach:.0f})
+        mins[3] = Min(mins[3], -32)
+        maxs[1] = Max(maxs[1], {turretPos[0] + turretReach:.0f})
+        maxs[2] = Max(maxs[2], {turretPos[1] + turretReach:.0f})
+        self:SetRenderBounds(mins, maxs)
     end
 
-    -- no engine power: no servo whine, the hand-crank sound instead (silent if the game has none)
+    -- No engine power: replace servo whine with the hand-crank sound (silent if unavailable)
     function ENT:OnUpdateMisc()
         local powered = self:GetEngineState() == 2
         self.WTTurretPoweredSound = self.WTTurretPoweredSound or self.TurrentMoveSound
@@ -1411,101 +2721,103 @@ if CLIENT then
             self.TurrentMoveSound = snd
         end
 
-        local lastYaw = self.currentTurretAng[2]
+        local last_yaw = self.currentTurretAng[2]
 
-        BaseClass.OnUpdateMisc( self )
+        BaseClass.OnUpdateMisc(self)
 
-        -- Glide's volume is for powered speeds (full at 20 deg/s)
+        -- Glide's volume is tuned for powered speeds (full at 20 deg/s)
         if not powered and self.turretSound then
-            local yawSpeed = math.abs( math.NormalizeAngle( self.currentTurretAng[2] - lastYaw ) ) / math.max( FrameTime(), 0.001 )
-            local volume = self.WTTurretManualSound and math.Clamp( yawSpeed / self.WTManualYawSpeed, 0, 1 ) or 0
+            local yaw_speed = Abs(NormalizeAngle(self.currentTurretAng[2] - last_yaw)) / Max(FrameTime(), 0.001)
+            local volume = self.WTTurretManualSound and Clamp(yaw_speed / self.WTManualYawSpeed, 0, 1) or 0
 
-            self.turretSound:ChangeVolume( volume * self.TurrentMoveVolume )
+            self.turretSound:ChangeVolume(volume * self.TurrentMoveVolume)
         end
     end
 
-    -- the crew sits inside the tank
-    hook.Add( "PrePlayerDraw", "WTGlide.HideCrew", function( ply )
+    -- The crew sits inside the tank
+    hook.Add("PrePlayerDraw", "WTGlide.HideCrew", function(ply)
         local vehicle = ply:GlideGetVehicle()
 
-        if IsValid( vehicle ) and vehicle.WTHideCrew then return true end
-    end )
+        if IsValid(vehicle) and vehicle.WTHideCrew then return true end
+    end)
 
     local TRACKS = {{
 {nl.join(trackLines)}
     }}
 
-    for _, t in ipairs( TRACKS ) do
-        for i, name in ipairs( t.materials ) do
-            local mat = Material( name )
+    for _, t in ipairs(TRACKS) do
+        for i, name in ipairs(t.materials) do
+            local mat = Material(name)
             t.materials[i] = not mat:IsError() and mat or nil
         end
     end
 
-    local trackMatrix = Matrix()
-    local trackOffset = Vector()
+    local track_matrix = Matrix()
+    local track_offset = Vector()
+    local smoke_rack_ang = Angle()
 
-    function ENT:Draw( flags )
-        for i, t in ipairs( TRACKS ) do
-            trackOffset[2] = self.trackScroll and self.trackScroll[i] or 0
-            trackMatrix:SetTranslation( trackOffset )
+    function ENT:Draw(flags)
+        for i, t in ipairs(TRACKS) do
+            track_offset[2] = self.trackScroll and self.trackScroll[i] or 0
+            track_matrix:SetTranslation(track_offset)
 
-            for _, mat in pairs( t.materials ) do
-                mat:SetMatrix( "$basetexturetransform", trackMatrix )
-                mat:SetMatrix( "$bumptransform", trackMatrix )
+            for _, mat in pairs(t.materials) do
+                mat:SetMatrix("$basetexturetransform", track_matrix)
+                mat:SetMatrix("$bumptransform", track_matrix)
             end
         end
 
-        BaseClass.Draw( self, flags ){smokeClientDraw}
+        BaseClass.Draw(self, flags){smokeClientDraw}
     end
 
-    -- road wheels ride the ground like War Thunder's suspension: the track is skinned to them
+    -- Road wheels ride the ground like War Thunder's suspension (clamped to real fender travel)
     local SUSPENSION = {{
 {nl.join(suspensionLines)}
     }}
-    local WHEEL_LIFT = {lift:.1f} -- physics wheels are mounted this far above the model's wheel centres
-    local suspensionPos = Vector()
+    local WHEEL_LIFT = {lift:.1f}
+    local VISUAL_DROOP = {visualDroop:.2f}
+    local VISUAL_BUMP = {visualBump:.2f}
+    local suspension_pos = Vector()
 
-    -- each road wheel follows its physics wheel, so the hull carries what the tracks show
     function ENT:UpdateSuspension()
         if not self.suspensionBones then return end
 
-        for i, s in ipairs( SUSPENSION ) do
+        for i, s in ipairs(SUSPENSION) do
             local bone = self.suspensionBones[i]
 
             if bone then
-                suspensionPos[2] = self:GetWheelOffset( s.wheel ) + WHEEL_LIFT -- bones are Y-up
-                self:ManipulateBonePosition( bone, suspensionPos, false )
+                suspension_pos[2] = Clamp(self:GetWheelOffset(s.wheel) + WHEEL_LIFT, -VISUAL_DROOP, VISUAL_BUMP)
+                self:ManipulateBonePosition(bone, suspension_pos, false)
             end
         end
     end
 
-    -- spin: rolls with physics wheel `wheel`; steer: turns by `angle` degrees at full steering (War Thunder's deflection)
+    -- spin: rolls with physics wheel `wheel`; steer: turns by `angle` degrees at full steering
     local WHEELS = {{
 {nl.join(wheelBoneLines)}
     }}
 
     function ENT:OnActivateMisc()
-        BaseClass.OnActivateMisc( self )
+        BaseClass.OnActivateMisc(self)
 
         self.wheelBones = {{}}
 
-        for i, w in ipairs( WHEELS ) do
-            self.wheelBones[i] = {{ spin = self:LookupBone( w.spin ), steer = w.angle ~= 0 and self:LookupBone( w.steer ) or nil }}
+        for i, w in ipairs(WHEELS) do
+            self.wheelBones[i] = {{spin = self:LookupBone(w.spin), steer = w.angle ~= 0 and self:LookupBone(w.steer) or nil}}
         end
 
         self.suspensionBones = {{}}
 
-        for i, s in ipairs( SUSPENSION ) do
-            self.suspensionBones[i] = self:LookupBone( s.bone )
+        for i, s in ipairs(SUSPENSION) do
+            self.suspensionBones[i] = self:LookupBone(s.bone)
         end
 
-        self.mgYawBone = self:LookupBone( "{aaYaw.name if aaYaw else ""}" )
-        self.mgPitchBone = self:LookupBone( "{aaPitch.name if aaPitch else ""}" ){smokeClientActivate}
+        self.mgYawBone = self:LookupBone("{aaYaw.name if aaYaw else ""}")
+        self.mgPitchBone = self:LookupBone("{aaPitch.name if aaPitch else ""}"){smokeClientActivate}
     end
 {smokeClientCleanup}
-    local spinAng, steerAng = Angle(), Angle()
-    local mgAng = Angle()
+    local spin_ang, steer_ang = Angle(), Angle()
+    local mg_ang = Angle()
 
     function ENT:OnUpdateAnimations()
         if not self.wheelBones then return end
@@ -1513,50 +2825,56 @@ if CLIENT then
         self.trackScroll = self.trackScroll or {{}}
         self.lastTrackSpin = self.lastTrackSpin or {{}}
 
-        for i, t in ipairs( TRACKS ) do
-            local spin = self:GetWheelSpin( t.wheel )
-            local delta = ( spin - ( self.lastTrackSpin[i] or spin ) + 180 ) % 360 - 180
+        for i, t in ipairs(TRACKS) do
+            local spin = self:GetWheelSpin(t.wheel)
+            local delta = (spin - (self.lastTrackSpin[i] or spin) + 180) % 360 - 180
 
-            self.trackScroll[i] = ( ( self.trackScroll[i] or 0 ) + delta * t.scale ) % 1
+            self.trackScroll[i] = ((self.trackScroll[i] or 0) + delta * t.scale) % 1
             self.lastTrackSpin[i] = spin
         end
 
         self:UpdateSuspension()
 
-        -- bones are Y-up (studiomdl $upaxis Y): rolling is around the bone's Z axis, steering around its Y axis (pitch slot)
+        -- Bones are Y-up (studiomdl $upaxis Y): rolling is around bone Z, steering around bone Y (pitch slot)
         local steering = self:GetSteering()
 
-        for i, w in ipairs( WHEELS ) do
+        for i, w in ipairs(WHEELS) do
             local b = self.wheelBones[i]
 
             if b.spin then
-                spinAng[2] = self:GetWheelSpin( w.wheel )
-                self:ManipulateBoneAngles( b.spin, spinAng, false )
+                spin_ang[2] = self:GetWheelSpin(w.wheel)
+                self:ManipulateBoneAngles(b.spin, spin_ang, false)
             end
 
             if b.steer then
-                steerAng[1] = -steering * w.angle
-                self:ManipulateBoneAngles( b.steer, steerAng, false )
+                steer_ang[1] = -steering * w.angle
+                self:ManipulateBoneAngles(b.steer, steer_ang, false)
             end
         end
 
-        -- roof machine gun: its body angle is relative to the hull, the bones to the turret
+        -- Roof machine gun: its body angle is relative to the hull, the bones to the turret
         local mg = self:GetWTMachineGun()
 
-        if IsValid( mg ) and self.mgYawBone and self.mgPitchBone and self.currentTurretAng then
-            local bodyAng = mg:GetLastBodyAngle()
+        if IsValid(mg) and (self.mgYawBone or self.mgPitchBone) and self.currentTurretAng then
+            local body_ang = mg:GetLastBodyAngle()
 
-            mgAng[1] = math.NormalizeAngle( bodyAng[2] - self.currentTurretAng[2] )
-            mgAng[2] = 0
-            self:ManipulateBoneAngles( self.mgYawBone, mgAng, false )
+            if self.mgYawBone then
+                mg_ang[1] = NormalizeAngle(body_ang[2] - self.currentTurretAng[2])
+                mg_ang[2] = 0
+                mg_ang[3] = 0
+                self:ManipulateBoneAngles(self.mgYawBone, mg_ang, false)
+            end
 
-            mgAng[1] = 0
-            mgAng[2] = -math.NormalizeAngle( bodyAng[1] )
-            self:ManipulateBoneAngles( self.mgPitchBone, mgAng, false )
+            if self.mgPitchBone then
+                mg_ang[1] = 0
+                mg_ang[2] = -NormalizeAngle(body_ang[1])
+                mg_ang[3] = 0
+                self:ManipulateBoneAngles(self.mgPitchBone, mg_ang, false)
+            end
 
-            if math.abs( bodyAng[1] - ( self.wtShadowMgPitch or 999 ) ) > 0.05 or math.abs( math.NormalizeAngle( bodyAng[2] - ( self.wtShadowMgYaw or 999 ) ) ) > 0.05 then
-                self.wtShadowMgPitch = bodyAng[1]
-                self.wtShadowMgYaw = bodyAng[2]
+            if Abs(body_ang[1] - (self.wtShadowMgPitch or 999)) > 0.05 or Abs(NormalizeAngle(body_ang[2] - (self.wtShadowMgYaw or 999))) > 0.05 then
+                self.wtShadowMgPitch = body_ang[1]
+                self.wtShadowMgYaw = body_ang[2]
                 self:MarkShadowAsDirty()
             end
         end
@@ -1564,181 +2882,535 @@ if CLIENT then
 end
 
 if SERVER then
-{smokeServerSetup}    -- Glide's torque only rises with rpm (a Clamp with min > max pins it to max), but War Thunder engines
-    -- give constant power: torque grows as rpm falls, up to MinRPMTorque, which is what climbs steep slopes
-    function ENT:GetTransmissionTorque( gear, minTorque, maxTorque )
-        if minTorque <= maxTorque then
-            return BaseClass.GetTransmissionTorque( self, gear, minTorque, maxTorque )
+{smokeServerSetup}    local WT_TORQ_A = {torqA:.4f}
+    local WT_TORQ_B = {torqB:.4f}
+    local WT_TORQ_C = {torqC:.4f}
+    local WT_SHIFT_TIME = {shiftTime:.2f}
+    local WT_NEUTRAL_RATIO = {neutralRatio:.2f}
+    local WHEEL_MID_X = {wheelMidX:.2f}
+    local WHEEL_LOADS = {{{wheelLoadsLiteral}}}
+    local WHEEL_DRIVEN = {{{wheelDrivenLiteral}}}
+
+    -- War Thunder non-CVT engine torque curve: quadratic torque(rpm / maxRPM) across discrete gears
+    function ENT:GetTransmissionTorque(gear, min_torque, max_torque)
+        local ratios = self.gearRatios
+        local ratio = ratios and ratios[gear]
+        if not ratio or ratio == 0 then return 0 end
+
+        local torque = max_torque
+
+        if min_torque ~= max_torque then
+            local x = Clamp(self:GetFlywheelRPM() / Max(self:GetMaxRPM(), 1), 0.1, 1.15)
+            local curve = Clamp(WT_TORQ_A * x * x + WT_TORQ_B * x + WT_TORQ_C, 0.45, 2.2)
+            torque = max_torque * curve
         end
 
-        local torque = math.Clamp( maxTorque * self:GetMaxRPM() / math.max( self:GetFlywheelRPM(), 1 ), maxTorque, minTorque )
-        torque = torque * ( 1 - self.clutch ) * self.gearRatios[gear] * self:GetDifferentialRatio() * self:GetTransmissionEfficiency()
+        torque = torque * (1 - self.clutch) * ratio * self:GetDifferentialRatio() * self:GetTransmissionEfficiency()
 
-        return gear == -1 and -torque or torque
+        return gear < 0 and -torque or torque
     end
 
-    -- engine rpm (and so gear choice) from ground speed: Glide uses wheel spin, and a few slipping
-    -- road wheels made it shift up at walking pace, killing the torque on slopes; tracks barely slip
-    function ENT:TransmissionToEngineRPM( gear, selfTbl )
-        return selfTbl.forwardSpeed / {radius:.1f} * 60 / ( 2 * math.pi ) * selfTbl.gearRatios[gear] * self:GetDifferentialRatio() * 60 / ( 2 * math.pi )
+    -- Engine RPM from ground speed so wheelspin on slopes/mud never causes premature upshifts
+    function ENT:TransmissionToEngineRPM(gear, self_tbl)
+        local ratios = self_tbl.gearRatios
+        local ratio = ratios and ratios[gear]
+        if not ratio then return 0 end
+
+        return self_tbl.forwardSpeed / {radius:.1f} * 60 / (2 * math.pi) * ratio * self:GetDifferentialRatio() * 60 / (2 * math.pi)
     end
 
-    function ENT:GetTransmissionMaxRPM( gear, selfTbl )
-        local ratio = selfTbl.isTurningInPlace and {neutralRatio:.2f} or selfTbl.gearRatios[gear]
-        return self:GetFlywheelRPM() / ratio / self:GetDifferentialRatio()
+    function ENT:GetTransmissionMaxRPM(gear, self_tbl)
+        local ratios = self_tbl.gearRatios
+        local ratio = self_tbl.isTurningInPlace and WT_NEUTRAL_RATIO or (ratios and ratios[gear] or 1)
+
+        return self:GetFlywheelRPM() / Max(ratio, 0.05) / self:GetDifferentialRatio()
     end
 
-    -- War Thunder shifts gears under load without dropping the clutch or cutting throttle
-    function ENT:SwitchGear( index, _cooldown )
+    -- War Thunder discrete multi-gear & multi-reverse automatic gearbox (replaces CVT)
+    function ENT:AutoGearSwitch(throttle, self_tbl)
+        if (self_tbl.switchCD or 0) > 0 then return end
+
+        local current_gear = self:GetGear()
+        local input_throttle = self:GetInputFloat(1, "accelerate", self_tbl)
+        local input_brake = self:GetInputFloat(1, "brake", self_tbl)
+        local speed = self_tbl.forwardSpeed
+        local min_rpm = self:GetMinRPM()
+        local max_rpm = self:GetMaxRPM()
+
+        -- Handle direction changes cleanly at low speed
+        if current_gear >= 0 then
+            if speed < 45 and input_brake > 0.2 and input_throttle < 0.1 then
+                self:SwitchGear(-1, 0.12)
+
+                return
+            end
+        else
+            if speed > -45 and input_throttle > 0.2 and input_brake < 0.1 then
+                self:SwitchGear(1, 0.12)
+
+                return
+            end
+        end
+
+        if current_gear == 0 then
+            if input_throttle > 0.1 then
+                self:SwitchGear(1, 0)
+            elseif input_brake > 0.2 then
+                self:SwitchGear(-1, 0)
+            end
+
+            return
+        end
+
+        -- Avoid shifting on severe wheelspin
+        if Abs(self_tbl.avgForwardSlip) > 4 then return end
+
+        local now = CurTime()
+        local upshift_rpm = max_rpm * 0.94
+        local lower_max_rpm = max_rpm * 0.76
+        local lower_force_rpm = max_rpm * 0.62
+        local hold_active = now < (self_tbl.wtShiftLockUntil or 0)
+
+        if current_gear > 0 then
+            local gear_rpm = self:TransmissionToEngineRPM(current_gear, self_tbl)
+            local downshift_rpm = min_rpm + (max_rpm - min_rpm) * (input_throttle > 0.1 and 0.40 or 0.25)
+
+            if current_gear < self_tbl.maxGear and input_throttle > 0.1 and speed > 15 and gear_rpm >= upshift_rpm then
+                self_tbl.wtShiftLockUntil = now + 0.35
+                self:SwitchGear(current_gear + 1, WT_SHIFT_TIME)
+            elseif current_gear > 1 then
+                -- Only downshift if the lower gear itself sits safely below upshift RPM (prevents 1<->2 hunting on wide steps)
+                local lower_rpm = self:TransmissionToEngineRPM(current_gear - 1, self_tbl)
+
+                if lower_rpm <= lower_max_rpm and (not hold_active or lower_rpm <= max_rpm * 0.58) and (gear_rpm <= downshift_rpm or lower_rpm <= lower_force_rpm) then
+                    local target = current_gear - 1
+
+                    while target > 1 and self:TransmissionToEngineRPM(target - 1, self_tbl) <= max_rpm * 0.72 do
+                        target = target - 1
+                    end
+
+                    self:SwitchGear(target, WT_SHIFT_TIME)
+                end
+            end
+        else
+            local gear_rpm = -self:TransmissionToEngineRPM(current_gear, self_tbl)
+            local downshift_rpm = min_rpm + (max_rpm - min_rpm) * (input_brake > 0.1 and 0.40 or 0.25)
+
+            if current_gear > self_tbl.minGear and input_brake > 0.1 and speed < -15 and gear_rpm >= upshift_rpm then
+                self_tbl.wtShiftLockUntil = now + 0.35
+                self:SwitchGear(current_gear - 1, WT_SHIFT_TIME)
+            elseif current_gear < -1 then
+                local lower_rpm = -self:TransmissionToEngineRPM(current_gear + 1, self_tbl)
+
+                if lower_rpm <= lower_max_rpm and (not hold_active or lower_rpm <= max_rpm * 0.58) and (gear_rpm <= downshift_rpm or lower_rpm <= lower_force_rpm) then
+                    local target = current_gear + 1
+
+                    while target < -1 and -self:TransmissionToEngineRPM(target + 1, self_tbl) <= max_rpm * 0.72 do
+                        target = target + 1
+                    end
+
+                    self:SwitchGear(target, WT_SHIFT_TIME)
+                end
+            end
+        end
+    end
+
+    -- Discrete WT shift pause with crisp clutch re-engagement so gear changes never stall momentum
+    function ENT:SwitchGear(index, cooldown)
         local prev = self:GetGear()
         if prev == index then return end
 
-        index = math.Clamp( index, self.minGear, self.maxGear )
-        self.switchCD = 0
-
-        if index == 0 or ( prev > 0 ) ~= ( index > 0 ) then
-            self.clutch = 1
+        if self.minGear and self.maxGear then
+            index = Clamp(index, self.minGear, self.maxGear)
+            if prev == index then return end
         end
 
-        self:SetGear( index )
+        local dir_change = prev ~= 0 and index ~= 0 and ((prev > 0) ~= (index > 0))
+        local delay = cooldown ~= nil and cooldown or WT_SHIFT_TIME
+
+        self.switchCD = index == 0 and 0 or (dir_change and Max(delay, 0.18) or delay)
+        self.clutch = (index == 0 or dir_change) and 0.9 or 0.22
+        self:SetGear(index)
     end
 
-    ENT.SpawnPositionOffset = Vector( 0, 0, 50 )
+    -- Per-wheel static CoG load balance: prevents nose-heavy/tail-heavy sag while preserving true WT weight transfer
+    function ENT:UpdateWheelParameters()
+        BaseClass.UpdateWheelParameters(self)
+
+        local base_spring = self:GetSpringStrength()
+        local base_damper = self:GetSpringDamper()
+        local base_fwd = self:GetForwardTractionMax()
+        local base_side_max = self:GetSideTractionMax()
+        local base_side_min = self:GetSideTractionMin()
+
+        for i, w in ipairs(self.wheels) do
+            if IsValid(w) then
+                local factor = WHEEL_LOADS[i] or 1
+                local grip_factor = Clamp(factor, 0.65, 1.35)
+                local p = w.params
+
+                p.springStrength = base_spring * factor
+                p.springDamper = base_damper * factor
+                p.forwardTractionMax = base_fwd * grip_factor
+                p.sideTractionMax = base_side_max * grip_factor
+                p.sideTractionMin = base_side_min * grip_factor
+            end
+        end
+    end
+
+    -- Balanced front/rear and left/right power distribution honoring WT driven axles and wheel midpoint
+    function ENT:UpdatePowerDistribution()
+        self.shouldUpdatePowerDistribution = false
+
+        local front_count, rear_count = 0, 0
+        local left_count, right_count = 0, 0
+
+        for i, w in ipairs(self.wheels) do
+            if IsValid(w) then
+                local state = w.state
+                local is_driven = WHEEL_DRIVEN[i] ~= false
+
+                state.isFrontWheel = w.params.basePos[1] >= WHEEL_MID_X
+                state.isOnRightSide = w.params.basePos[2] > 0
+
+                if is_driven then
+                    if state.isFrontWheel then
+                        front_count = front_count + 1
+                    else
+                        rear_count = rear_count + 1
+                    end
+
+                    if state.isOnRightSide then
+                        right_count = right_count + 1
+                    else
+                        left_count = left_count + 1
+                    end
+                end
+            end
+        end
+
+        local front_share = 0.5 + self:GetPowerDistribution() * 0.5
+        local rear_share = 1 - front_share
+        local front_dist = front_count > 0 and (front_share / front_count) or 0
+        local rear_dist = rear_count > 0 and (rear_share / rear_count) or 0
+        local left_dist = left_count > 0 and (0.5 / left_count) or 0
+        local right_dist = right_count > 0 and (0.5 / right_count) or 0
+
+        for i, w in ipairs(self.wheels) do
+            if IsValid(w) then
+                if WHEEL_DRIVEN[i] ~= false then
+                    w.state.distributionFactor = w.state.isFrontWheel and front_dist or rear_dist
+                    w.sideDistributionFactor = w.state.isOnRightSide and right_dist or left_dist
+                else
+                    w.state.distributionFactor = 0
+                    w.sideDistributionFactor = 0
+                end
+            end
+        end
+    end
+
+    ENT.SpawnPositionOffset = Vector(0, 0, 50)
 {nl.join(soundServer)}
 
-    local mgPos = Vector()
-    local yawAng = Angle()
+    function ENT:OnWeaponFire(weapon, slot_index)
+        local shell_idx = weapon and weapon.wtShellIndex
+        if not shell_idx then
+            return true
+        end
 
-    -- PrimaryAttack of the coaxial MG VSWEP (driver weapon slot 2)
-    local function FireCoaxial( weapon )
-        weapon:TakePrimaryAmmo( 1 )
-        weapon:SetNextPrimaryFire( CurTime() + weapon.FireDelay )
+        if self:WaterLevel() > 2 then
+            return false
+        end
+
+        if self.isCannonInsideWall then
+            weapon.nextFire = 0
+
+            return false
+        end
+
+        local shell = WT_SHELLS[shell_idx] or WT_SHELL
+        local aim_pos = self:GetTurretAimPosition()
+        local projectile_pos = self:GetProjectileStartPos()
+        local dir = aim_pos - projectile_pos
+        dir:Normalize()
+
+        local projectile = Glide.FireProjectile(projectile_pos, dir:Angle(), self:GetDriver(), self)
+        if IsValid(projectile) then
+            projectile.damage = shell.Damage
+            projectile.radius = shell.BlastRadius
+            projectile:SetProjectileSpeed(shell.Speed)
+            projectile:SetProjectileGravity(shell.Gravity)
+            projectile:SetSmokeColor(shell.SmokeColor)
+            projectile:SetNW2Vector("WTMuzzlePos", projectile_pos)
+
+            if shell.Model ~= "" then
+                projectile:SetModel(shell.Model)
+                projectile:SetMaterial("")
+            else
+                projectile:SetMaterial("phoenix_storms/concrete0")
+            end
+
+            if shell.IsKinetic then
+                -- APFSDS / APDS / APCR / solid AP: direct kinetic impact with sparks & momentum, no HE explosion fireball
+                local impact_scale = shell.ImpactScale
+
+                function projectile:Explode()
+                    if self.hasExploded then return end
+                    self.hasExploded = true
+
+                    if CurTime() <= self.lifeTime then
+                        local hit_pos = self:GetPos()
+                        local vel = self.velocity
+                        local hit_dir = (vel and vel:LengthSqr() > 1) and vel:GetNormalized() or self:GetForward()
+                        local tr = util.TraceLine({{
+                            start = hit_pos - hit_dir * 24,
+                            endpos = hit_pos + hit_dir * 32,
+                            filter = {{self, self:GetOwner()}},
+                            mask = MASK_SHOT
+                        }})
+
+                        local pos = tr.Hit and tr.HitPos or hit_pos
+                        local normal = tr.Hit and tr.HitNormal or -hit_dir
+                        local attacker = IsValid(self.attacker) and self.attacker or self
+
+                        if tr.Hit and IsValid(tr.Entity) then
+                            local dmg = DamageInfo()
+                            dmg:SetAttacker(attacker)
+                            dmg:SetInflictor(self)
+                            dmg:SetDamage(self.damage)
+                            dmg:SetDamageType(bit.bor(DMG_DIRECT, DMG_AIRBOAT))
+                            dmg:SetDamagePosition(pos)
+                            dmg:SetDamageForce(hit_dir * self.damage * 45)
+                            tr.Entity:TakeDamageInfo(dmg)
+
+                            local hit_phys = tr.Entity:GetPhysicsObject()
+                            if IsValid(hit_phys) then
+                                hit_phys:ApplyForceOffset(hit_dir * self.damage * 45, pos)
+                            end
+                        end
+
+                        local mat = tr.Hit and tr.MatType or MAT_CONCRETE
+                        local in_water = mat == MAT_SLOSH or bit.band(util.PointContents(pos), CONTENTS_WATER) ~= 0
+                        local is_metal = mat == MAT_METAL or mat == MAT_GRATE or mat == MAT_VENT or mat == MAT_COMPUTER
+
+                        if in_water then
+                            local splash = EffectData()
+                            splash:SetOrigin(pos)
+                            splash:SetScale(Clamp(impact_scale * 6, 4, 14))
+                            util.Effect("watersplash", splash, true, true)
+                            sound.Play("ambient/water/water_splash" .. math.random(1, 3) .. ".wav", pos, 90, math.random(85, 110), 0.95)
+                        elseif is_metal then
+                            local spark = EffectData()
+                            spark:SetOrigin(pos)
+                            spark:SetNormal(normal)
+                            spark:SetMagnitude(impact_scale)
+                            spark:SetScale(impact_scale)
+                            spark:SetRadius(impact_scale * 2)
+                            util.Effect("MetalSpark", spark, true, true)
+                            util.Effect("ManhackSparks", spark, true, true)
+                            sound.Play("physics/metal/metal_solid_impact_bullet" .. math.random(1, 4) .. ".wav", pos, 95, math.random(78, 105), 1)
+                        elseif mat == MAT_DIRT or mat == MAT_SAND or mat == MAT_GRASS or mat == MAT_FOLIAGE or mat == MAT_SNOW then
+                            sound.Play("physics/surfaces/sand_impact_bullet" .. math.random(1, 4) .. ".wav", pos, 90, math.random(82, 108), 0.95)
+                        elseif mat == MAT_WOOD then
+                            sound.Play("physics/wood/wood_solid_impact_bullet" .. math.random(1, 5) .. ".wav", pos, 90, math.random(85, 108), 0.95)
+                        elseif mat == MAT_GLASS then
+                            sound.Play("physics/glass/glass_impact_bullet" .. math.random(1, 4) .. ".wav", pos, 90, math.random(85, 108), 0.95)
+                        elseif mat == MAT_FLESH or mat == MAT_ALIENFLESH or mat == MAT_BLOODYFLESH or mat == MAT_ANTLION then
+                            sound.Play("physics/flesh/flesh_impact_bullet" .. math.random(1, 5) .. ".wav", pos, 88, math.random(85, 108), 0.95)
+                        else
+                            sound.Play("physics/concrete/concrete_impact_bullet" .. math.random(1, 4) .. ".wav", pos, 92, math.random(80, 105), 0.95)
+                        end
+
+                        if tr.Hit and not in_water then
+                            local impact = EffectData()
+                            impact:SetOrigin(pos)
+                            impact:SetStart(pos - hit_dir * 16)
+                            impact:SetNormal(normal)
+                            impact:SetSurfaceProp(tr.SurfaceProps or 0)
+                            impact:SetHitBox(tr.HitBox or 0)
+                            impact:SetEntity(tr.Entity)
+                            util.Effect("Impact", impact, true, true)
+                        end
+                    end
+
+                    self.attacker = nil
+                    self:Remove()
+                end
+            elseif shell.SmallBlast then
+                -- Small-caliber HE / low-filler APHE: crisp turret burst instead of oversized missile fireball
+                function projectile:Explode()
+                    if self.hasExploded then return end
+                    self.hasExploded = true
+
+                    if CurTime() <= self.lifeTime then
+                        Glide.CreateExplosion(self, self.attacker, self:GetPos(), self.radius, self.damage, -self:GetForward(), Glide.EXPLOSION_TYPE.TURRET)
+                    end
+
+                    self.attacker = nil
+                    self:Remove()
+                end
+            end
+        end
+
+        self:EmitSound(self.TurretFireSound, 100, math.random(95, 105), self.TurretFireVolume)
+        self:SetNW2Float("WTRecoilTime", CurTime()){reloadScheduleLine}
+
+        local eff = EffectData()
+        eff:SetOrigin(projectile_pos + dir * (16 + shell.MuzzleScale * 14))
+        eff:SetNormal(dir)
+        eff:SetScale(shell.MuzzleScale)
+        util.Effect("glide_tank_cannon", eff)
+
+        local phys = self:GetPhysicsObject()
+        if self.hasValidPhysics and IsValid(phys) then
+            phys:ApplyForceOffset(dir * phys:GetMass() * -shell.RecoilForce, projectile_pos)
+        end
+
+        local driver = self:GetDriver()
+        if IsValid(driver) then
+            Glide.SendViewPunch(driver, -shell.ViewPunch)
+        end
+
+        return false
+    end
+
+    local mg_pos, mg_pitch_pos = Vector(), Vector()
+    local yaw_ang, mg_yaw_ang = Angle(), Angle()
+
+    -- PrimaryAttack of the coaxial MG VSWEP
+    local function FireCoaxial(weapon)
+        weapon:TakePrimaryAmmo(1)
+        weapon:SetNextPrimaryFire(CurTime() + weapon.FireDelay)
         weapon:ShootEffects()
 
         local vehicle = weapon.Vehicle
 
-        vehicle:FireBullet( {{
-            pos = vehicle:GetGunPoint( vehicle.coaxOffset ),
+        vehicle:FireBullet({{
+            pos = vehicle:GetGunPoint(vehicle.coaxOffset),
             ang = vehicle:GetTurretAimDirection():Angle(),
-            attacker = vehicle:GetSeatDriver( 1 ),
+            attacker = vehicle:GetSeatDriver(1),
             damage = weapon.Damage
-        }} )
+        }})
     end
 
-    function ENT:OnUpdateFeatures( dt )
-        BaseClass.OnUpdateFeatures( self, dt )
+    function ENT:OnUpdateFeatures(dt)
+        BaseClass.OnUpdateFeatures(self, dt){reloadSoundCheck}{smokeThinkBlock}
 
         local mg = self:GetWTMachineGun()
-        if not IsValid( mg ) then return end
+        if not IsValid(mg) then return end
 
-        mg:UpdateUser( self:GetSeatDriver( 2 ) )
+        mg:UpdateUser(self:GetSeatDriver(2))
 
-        -- the roof mount turns with the turret
-        mgPos:Set( self.mgOffset )
+        -- Exact roof MG kinematic chain: TurretOffset + Rot(mgYawOffset, turret_yaw) + Rot(mgPitchOffset, mg_yaw)
+        mg_pos:Set(self.mgYawOffset)
 {mgRotateLine}
-        mgPos:Add( self.TurretOffset )
-        mg:SetLocalPos( mgPos )
+        mg_pitch_pos:Set(self.mgPitchOffset)
+        mg_yaw_ang[2] = mg:GetLastBodyAngle()[2]
+        mg_pitch_pos:Rotate(mg_yaw_ang)
+        mg_pos:Add(mg_pitch_pos)
+        mg_pos:Add(self.TurretOffset)
+        mg:SetLocalPos(mg_pos)
     end
 
-    -- the camo is in the textures, skip Glide's random paint
+    -- The camo is in the textures, skip Glide's random paint
     function ENT:GetSpawnColor()
-        return Color( 255, 255, 255 )
+        return Color(255, 255, 255)
     end
 
-    -- single-differential (clutch-brake) tanks pivot around the braked inner track instead of counter-rotating both
+    -- Single-differential (clutch-brake) tanks pivot around the braked inner track instead of counter-rotating both
     ENT.WTSingleFlow = {"true" if options["singleFlow"] else "false"}
-    -- wheeled vehicles steer their axles like a car
+    -- Wheeled vehicles steer their axles like an armoured car
     ENT.CanTurnInPlace = {"false" if wheeled else "true"}
     ENT.WTTracked = {"false" if wheeled else "true"}
 
     -- base_glide_tank requires 100% of wheels grounded for neutral turn, which fails on bumpy terrain
-    function ENT:EngineThink( dt, selfTbl )
-        if not selfTbl.WTTracked then
-            return BaseClass.EngineThink( self, dt, selfTbl )
+    function ENT:EngineThink(dt, self_tbl)
+        if not self_tbl.WTTracked then
+            return BaseClass.EngineThink(self, dt, self_tbl)
         end
 
-        local inputThrottle = self:GetInputFloat( 1, "accelerate", selfTbl )
-        local inputBrake = self:GetInputFloat( 1, "brake", selfTbl )
-        local inputSteer = self:GetInputFloat( 1, "steer", selfTbl )
-        local amphibiousMode = self.IsAmphibious and self:GetWaterState() > 0
+        local input_throttle = self:GetInputFloat(1, "accelerate", self_tbl)
+        local input_brake = self:GetInputFloat(1, "brake", self_tbl)
+        local input_steer = self:GetInputFloat(1, "steer", self_tbl)
+        local amphibious_mode = self.IsAmphibious and self:GetWaterState() > 0
 
-        selfTbl.isTurningInPlace = selfTbl.CanTurnInPlace and not amphibiousMode
-            and selfTbl.groundedCount >= math.max( 2, math.ceil( selfTbl.wheelCount * 0.5 ) )
-            and math.abs( selfTbl.forwardSpeed ) < 100 and math.abs( inputSteer ) > 0.1
-            and math.abs( inputThrottle + inputBrake ) < 0.1
+        self_tbl.isTurningInPlace = self_tbl.CanTurnInPlace and not amphibious_mode
+            and self_tbl.groundedCount >= Max(2, math.ceil(self_tbl.wheelCount * 0.5))
+            and Abs(self_tbl.forwardSpeed) < 100 and Abs(input_steer) > 0.1
+            and Abs(input_throttle + input_brake) < 0.1
 
-        if selfTbl.isTurningInPlace then
-            self:SetGear( 1 )
+        if self_tbl.isTurningInPlace then
+            self:SetGear(1)
 
-            local throttle = Glide.ExpDecay( self:GetEngineThrottle(), math.abs( inputSteer ), 4, dt )
-            self:SetEngineThrottle( throttle )
+            local throttle = Glide.ExpDecay(self:GetEngineThrottle(), Abs(input_steer), 4, dt)
+            self:SetEngineThrottle(throttle)
 
-            local minRPM = self:GetMinRPM()
-            local rpmRange = self:GetMaxRPM() - minRPM
-            local currentPower = ( self:GetEngineRPM() - minRPM ) / rpmRange
+            local min_rpm = self:GetMinRPM()
+            local rpm_range = self:GetMaxRPM() - min_rpm
+            local current_power = (self:GetEngineRPM() - min_rpm) / Max(rpm_range, 1)
 
-            currentPower = Glide.ExpDecay( currentPower, throttle * 0.5, 2, dt )
-            self:SetFlywheelRPM( minRPM + rpmRange * currentPower )
+            current_power = Glide.ExpDecay(current_power, throttle * 0.55, 2.5, dt)
+            self:SetFlywheelRPM(min_rpm + rpm_range * current_power)
 
-            local torque = self:GetMaxRPMTorque() * selfTbl.TurnInPlaceTorqueMultiplier * inputSteer * throttle
-            selfTbl.availableFrontTorque = torque
-            selfTbl.availableRearTorque = -torque
-            selfTbl.frontBrake = 0
-            selfTbl.rearBrake = 0
+            local torque = self:GetMaxRPMTorque() * self_tbl.TurnInPlaceTorqueMultiplier * input_steer * throttle
+            self_tbl.availableFrontTorque = torque
+            self_tbl.availableRearTorque = -torque
+            self_tbl.frontBrake = 0
+            self_tbl.rearBrake = 0
         else
-            BaseClass.EngineThink( self, dt, selfTbl )
+            BaseClass.EngineThink(self, dt, self_tbl)
         end
     end
 
-    -- keep road wheels aligned along the hull during neutral/pivot turns so opposite track torques don't fight or cancel spin
-    function ENT:UpdateSteering( dt, selfTbl )
-        if selfTbl.WTTracked and selfTbl.isTurningInPlace then
-            local inputSteer = Glide.ExpDecay( selfTbl.inputSteer, self:GetInputFloat( 1, "steer" ), 4, dt )
+    -- Keep road wheels aligned along the hull during neutral/pivot turns so opposite track torques don't fight
+    function ENT:UpdateSteering(dt, self_tbl)
+        if self_tbl.WTTracked and self_tbl.isTurningInPlace then
+            local input_steer = Glide.ExpDecay(self_tbl.inputSteer, self:GetInputFloat(1, "steer"), 4, dt)
 
-            self:SetSteering( inputSteer )
-            selfTbl.steerAngle[2] = 0
-            selfTbl.inputSteer = inputSteer
+            self:SetSteering(input_steer)
+            self_tbl.steerAngle[2] = 0
+            self_tbl.inputSteer = input_steer
         else
-            BaseClass.UpdateSteering( self, dt, selfTbl )
+            BaseClass.UpdateSteering(self, dt, self_tbl)
         end
     end
 
-    function ENT:WheelThink( dt, selfTbl )
-        BaseClass.WheelThink( self, dt, selfTbl )
+    function ENT:WheelThink(dt, self_tbl)
+        BaseClass.WheelThink(self, dt, self_tbl)
 
-        if not selfTbl.WTTracked then return end
+        if not self_tbl.WTTracked then return end
 
-        local maxRPM = self:GetTransmissionMaxRPM( self:GetGear(), selfTbl )
+        local max_rpm = self:GetTransmissionMaxRPM(self:GetGear(), self_tbl)
 
-        for _, w in Glide.EntityPairs( selfTbl.wheels ) do
-            if w:GetRPM() < -maxRPM then w:SetRPM( -maxRPM ) end
+        for _, w in Glide.EntityPairs(self_tbl.wheels) do
+            if w:GetRPM() < -max_rpm then w:SetRPM(-max_rpm) end
         end
 
-        -- Glide gives every wheel a fixed share and drops the airborne ones' share; a track carries the
-        -- sprocket's pull to whichever road wheels touch the ground, so they get their side's whole share
-        local count, grounded, avSum = {{ 0, 0 }}, {{ 0, 0 }}, {{ 0, 0 }}
+        -- A track carries sprocket pull to whichever road wheels touch the ground
+        local count, grounded, av_sum = {{0, 0}}, {{0, 0}}, {{0, 0}}
 
-        for _, w in Glide.EntityPairs( selfTbl.wheels ) do
+        for _, w in Glide.EntityPairs(self_tbl.wheels) do
             local side = w.state.isOnRightSide and 2 or 1
             count[side] = count[side] + 1
 
             if w.state.isOnGround then
                 grounded[side] = grounded[side] + 1
-                avSum[side] = avSum[side] + w.state.angularVelocity
+                av_sum[side] = av_sum[side] + w.state.angularVelocity
             end
         end
 
-        local inputSteer = selfTbl.inputSteer or 0
-        local steerMag = math.abs( inputSteer )
-        local innerRight = inputSteer < 0
-        local surfaceGrip = selfTbl.surfaceGrip
+        local input_steer = self_tbl.inputSteer or 0
+        local steer_mag = Abs(input_steer)
+        local inner_right = input_steer < 0
+        local surface_grip = self_tbl.surfaceGrip
+        local speed_factor = Clamp(Abs(self_tbl.forwardSpeed) / 700, 0, 1)
 
-        for _, w in Glide.EntityPairs( selfTbl.wheels ) do
+        for _, w in Glide.EntityPairs(self_tbl.wheels) do
             local state = w.state
             local side = state.isOnRightSide and 2 or 1
 
             if grounded[side] > 0 then
-                state.angularVelocity = avSum[side] / grounded[side]
+                state.angularVelocity = av_sum[side] / grounded[side]
             end
 
             if state.isOnGround and grounded[side] < count[side] then
@@ -1747,29 +3419,31 @@ if SERVER then
                 state.forwardTractionMult = state.forwardTractionMult * scale
             end
 
-            if selfTbl.isTurningInPlace then
+            if self_tbl.isTurningInPlace then
                 state.sideTractionMult = state.sideTractionMult * 0.15
-            elseif steerMag > 0.1 then
-                if state.isOnRightSide == innerRight then
-                    state.torque = state.torque * ( 1 - 0.85 * steerMag )
-                    state.brake = math.max( state.brake, 0.25 * steerMag )
+            elseif steer_mag > 0.1 then
+                local brake_scale = Lerp(speed_factor, 0.28, 0.14)
+
+                if state.isOnRightSide == inner_right then
+                    state.torque = state.torque * (1 - 0.85 * steer_mag)
+                    state.brake = Max(state.brake, brake_scale * steer_mag)
                 else
-                    state.torque = state.torque * ( 1 + 0.50 * steerMag )
+                    state.torque = state.torque * (1 + 0.45 * steer_mag)
                 end
 
-                state.sideTractionMult = state.sideTractionMult * 0.55
+                state.sideTractionMult = state.sideTractionMult * Lerp(speed_factor, 0.50, 0.72)
             end
 
             if state.isOnGround then
-                local grip = surfaceGrip[state.lastSurfaceId] or 1
+                local grip = surface_grip[state.lastSurfaceId] or 1
                 local cap = w.params.forwardTractionMax * grip * state.forwardTractionMult * 0.90
-                state.torque = math.Clamp( state.torque, -cap, cap )
+                state.torque = Clamp(state.torque, -cap, cap)
             end
         end
 
-        if not selfTbl.WTSingleFlow or not selfTbl.isTurningInPlace then return end
+        if not self_tbl.WTSingleFlow or not self_tbl.isTurningInPlace then return end
 
-        for _, w in Glide.EntityPairs( selfTbl.wheels ) do
+        for _, w in Glide.EntityPairs(self_tbl.wheels) do
             local state = w.state
 
             if state.torque < 0 then
@@ -1781,101 +3455,126 @@ if SERVER then
 
     function ENT:CreateFeatures()
         local phys = self:GetPhysicsObject()
-        if IsValid( phys ) then
+        if IsValid(phys) then
             local mins, maxs = phys:GetAABB()
-            local sx, sy, sz = ( maxs[1] - mins[1] ) * 0.0254, ( maxs[2] - mins[2] ) * 0.0254, ( maxs[3] - mins[3] ) * 0.0254
+            local sx, sy, sz = (maxs[1] - mins[1]) * 0.0254, (maxs[2] - mins[2]) * 0.0254, (maxs[3] - mins[3]) * 0.0254
             -- x64 cestudiomdl can write 4-12x inflated multi-hull inertia into .phy; cap to tapered hull box inertia
             local m = phys:GetMass() * 0.65 / 12
             local cur = phys:GetInertia()
-            phys:SetInertia( Vector( math.min( cur[1], m * ( sy * sy + sz * sz ) ), math.min( cur[2], m * ( sx * sx + sz * sz ) ), math.min( cur[3], m * ( sx * sx + sy * sy ) ) ) )
+            phys:SetInertia(Vector(Min(cur[1], m * (sy * sy + sz * sz)), Min(cur[2], m * (sx * sx + sz * sz)), Min(cur[3], m * (sx * sx + sy * sy))))
         end
 
-        self:SetDifferentialRatio( {diff:.3f} )
-        -- War Thunder gearbox: rated power at the redline of every gear, more torque below it (see GetTransmissionTorque)
-        self:SetMinRPMTorque( {maxTorque * torqueRise:.0f} )
-        self:SetMaxRPMTorque( {maxTorque:.0f} )
-        self.engineBrakeTorque = {maxTorque * 40 / 35:.0f}
-        self:SetBrakePower( {20000 * massScale * perWheel:.0f} )
-        -- base_glide_tank's suspension is tuned for 20000 kg too
-        self:SetSuspensionLength( {restComp + lift:.1f} )
-        self:SetSpringStrength( {springStrength:.0f} )
-        self:SetSpringDamper( {springDamper:.0f} )
-        -- and so is its traction: cap tracked forward traction to ~0.53g so 1st gear launches without wheelies
-        self:SetForwardTractionMax( {(16000 if not wheeled else 50000) * massScale * perWheel:.0f} )
-        self:SetSideTractionMultiplier( {800 * massScale * perWheel:.0f} )
-        self:SetSideTractionMax( {12000 * massScale * perWheel:.0f} )
-        self:SetSideTractionMin( {10000 * massScale * perWheel:.0f} )
+        self.flywheelMass = {flywheelMass:.1f}
+        self:SetMinRPM({minRPM:.0f})
+        self:SetMaxRPM({maxRPM:.0f})
+        self:SetDifferentialRatio({diff:.3f})
+        -- War Thunder non-CVT engine: rated torque at redline with quadratic RPM torque curve (see GetTransmissionTorque)
+        self:SetMinRPMTorque({maxTorque * 0.75:.0f})
+        self:SetMaxRPMTorque({maxTorque:.0f})
+        self.engineBrakeTorque = {maxTorque * 40.0 / 35.0:.0f}
+        self:SetBrakePower({20000.0 * massScale * perWheel:.0f})
+        -- Suspension calibrated to hull mass, rest sag, and per-wheel static CoG load balance
+        self:SetSuspensionLength({restComp + lift:.1f})
+        self:SetSpringStrength({springStrength:.0f})
+        self:SetSpringDamper({springDamper:.0f})
+        -- Traction calibrated for WT feel: tracked avoids wheelies, wheeled avoids rollover while staying planted
+        self:SetForwardTractionMax({(16000.0 if not wheeled else 32000.0) * massScale * perWheel:.0f})
+        self:SetSideTractionMultiplier({(800.0 if not wheeled else 650.0) * massScale * perWheel:.0f})
+        self:SetSideTractionMax({(12000.0 if not wheeled else 10500.0) * massScale * perWheel:.0f})
+        self:SetSideTractionMin({(10000.0 if not wheeled else 7500.0) * massScale * perWheel:.0f})
 
-        self:SetMaxSteerAngle( {maxSteer:.1f} )
+        self:SetMaxSteerAngle({maxSteer:.1f})
+        self:SetSteerConeMaxSpeed({steerMaxSpeed:.0f})
+        self:SetSteerConeMaxAngle({steerMaxAngle:.2f})
+        self:SetSteerConeChangeRate({steerChangeRate:.1f})
+        self:SetCounterSteer({counterSteer:.2f})
 {nl.join(rollingLines)}
 
-        self:CreateSeat( {vec(seatPos)}, Angle( 0, 270, 0 ), Vector( 0, 150, 0 ), true )
+        self:CreateSeat({vec(seatPos)}, Angle(0, 270, 0), Vector(0, 150, 0), true)
 {nl.join(weaponLines)}
 
 {nl.join(wheelLines)}
 
         -- The model already shows wheels and tracks
-        for _, w in ipairs( self.wheels ) do
-            Glide.HideEntity( w, true )
+        for _, w in ipairs(self.wheels) do
+            Glide.HideEntity(w, true)
 
             if self.WTTracked then
-                local s = math.min( w:GetRadius() * 0.45, 9.5 )
-                w.state.traceData.mins = Vector( -s, -s, 0 )
-                w.state.traceData.maxs = Vector( s, s, w:GetRadius() * 0.5 )
+                local s = Min(w:GetRadius() * 0.45, 9.5)
+                w.state.traceData.mins = Vector(-s, -s, 0)
+                w.state.traceData.maxs = Vector(s, s, w:GetRadius() * 0.5)
             end
         end
     end
 
-    -- muzzle from the turret angles: server bone matrices are stale (they read as the hull origin, so the
-    -- base "cannon inside a wall" trace hit the ground and blocked firing)
-    local gunPivot = {vec([a - b for a, b in zip(gunPivot, turretPos)])}
-    local muzzleOffset = {vec([a - b for a, b in zip(gamePos(muzzle), gunPivot)] if muzzle else (100, 0, 0))}
-    local gunPos, gunPitch, turretYaw = Vector(), Angle(), Angle()
+    -- Muzzle from turret angles: server bone matrices are stale (they read as hull origin)
+    local gun_pivot = {vec([a - b for a, b in zip(gunPivot, turretPos)])}
+    local muzzle_offset = {vec([a - b for a, b in zip(gamePos(muzzle), gunPivot)] if muzzle else (100, 0, 0))}
+    local gun_pos, gun_pitch, turret_yaw = Vector(), Angle(), Angle()
 
     --- World position of a point given relative to the gun's elevation pivot
-    function ENT:GetGunPoint( offset )
-        local turretAng = self:GetTurretAngle()
-        gunPitch[1] = {gunPitchExpr}
+    function ENT:GetGunPoint(offset)
+        local turret_ang = self:GetTurretAngle()
+        gun_pitch[1] = {gunPitchExpr}
 
-        gunPos:Set( offset )
-        gunPos:Rotate( gunPitch )
-        gunPos:Add( gunPivot )
+        gun_pos:Set(offset)
+        gun_pos:Rotate(gun_pitch)
+        gun_pos:Add(gun_pivot)
 {gunYawRotate}
-        gunPos:Add( self.TurretOffset )
+        gun_pos:Add(self.TurretOffset)
 
-        return self:LocalToWorld( gunPos )
+        return self:LocalToWorld(gun_pos)
     end
 
     function ENT:GetProjectileStartPos()
-        return self:GetGunPoint( muzzleOffset )
-    end{tankWeaponThink}
+        return self:GetGunPoint(muzzle_offset)
+    end{selectWeaponBlock}{tankWeaponThink}
 end
 
 local ang = Angle()
+local barrel_recoil_pos = Vector()
 
-function ENT:ManipulateTurretBones( turretAng )
+function ENT:ManipulateTurretBones(turret_ang)
     if not self.turretBone then
-        self.turretBone = self:LookupBone( "{turret.name if turret else "bone_turret"}" )
-        self.gunBone = self:LookupBone( "{gun.name if gun else "bone_gun"}" )
+        self.turretBone = self:LookupBone("{turret.name if turret else "bone_turret"}")
+        self.gunBone = self:LookupBone("{gun.name if gun else "bone_gun"}")
+        self.barrelBone = self:LookupBone("{barrel.name if barrel else "bone_gun_barrel"}")
     end
 
     if not self.turretBone then return end
 
 {turretBoneManip}
 
-    if CLIENT and ( math.abs( turretAng[1] - ( self.wtShadowPitch or 999 ) ) > 0.05 or math.abs( math.NormalizeAngle( turretAng[2] - ( self.wtShadowYaw or 999 ) ) ) > 0.05 ) then
-        self.wtShadowPitch = turretAng[1]
-        self.wtShadowYaw = turretAng[2]
+    if CLIENT and (Abs(turret_ang[1] - (self.wtShadowPitch or 999)) > 0.05 or Abs(NormalizeAngle(turret_ang[2] - (self.wtShadowYaw or 999))) > 0.05) then
+        self.wtShadowPitch = turret_ang[1]
+        self.wtShadowYaw = turret_ang[2]
         self:MarkShadowAsDirty()
     end
 
     if not self.gunBone then return end
 
     ang[1] = 0
-    ang[2] = -( {gunPitchExpr} )
+    ang[2] = -({gunPitchExpr})
     ang[3] = 0
 
-    self:ManipulateBoneAngles( self.gunBone, ang, false )
+    self:ManipulateBoneAngles(self.gunBone, ang, false)
+
+    if CLIENT and self.barrelBone then
+        local elapsed = CurTime() - self:GetNW2Float("WTRecoilTime", -10)
+        local recoil_dist = 0
+
+        if elapsed >= 0 and elapsed < (0.05 + WT_SHELL.RecoilRecover) then
+            if elapsed < 0.05 then
+                recoil_dist = (elapsed / 0.05) * WT_SHELL.BarrelRecoil
+            else
+                local t = (elapsed - 0.05) / WT_SHELL.RecoilRecover
+                recoil_dist = (1 - t) * (1 - t) * WT_SHELL.BarrelRecoil
+            end
+        end
+
+        barrel_recoil_pos[1] = -recoil_dist
+        self:ManipulateBonePosition(self.barrelBone, barrel_recoil_pos, false)
+    end
 end
 '''
 
@@ -2455,7 +4154,7 @@ def generateAircraftLua(className:str, printName:str, modelPath:str, skeleton, b
 	node = skeleton.getNodeByName
 	mass = min(float(options.get("mass", aircraftMass(fm))), 50000)
 	inertia = aircraftInertia(fm, mass) if not heli else None
-	inertiaLine = f"        self:GetPhysicsObject():SetInertia( {vec(inertia)} )" if inertia else ""
+	inertiaLine = f"        self:GetPhysicsObject():SetInertia({vec(inertia)})" if inertia else ""
 	maxSpeed = float(options.get("maxSpeed", 2400))
 	engineForce = float(options.get("engineForce", 350))
 	positions = [gamePos(n) for n in skeleton.getNodes()]
@@ -2473,26 +4172,26 @@ def generateAircraftLua(className:str, printName:str, modelPath:str, skeleton, b
 	nl = "\n"
 
 	wheelLines = [
-		f"        self:CreateWheel( {vec((p[0], p[1], p[2] + BUMP_TRAVEL))}, {{ radius = {r:.1f}, steerMultiplier = {1 if steer else 0}, suspensionLength = {suspension:.1f}, "
+		f"        self:CreateWheel({vec((p[0], p[1], p[2] + BUMP_TRAVEL))}, {{radius = {r:.1f}, steerMultiplier = {1 if steer else 0}, suspensionLength = {suspension:.1f}, "
 		f"springStrength = {spring:.0f}, springDamper = {damper:.0f}, brakePower = {2000 * massScale:.0f}, forwardTractionMax = {2600 * massScale:.0f}, sideTractionMultiplier = {250 * massScale:.0f}, "
-		f"sideTractionMax = {2400 * massScale:.0f}, sideTractionMin = {800 * massScale:.0f} }} )"
+		f"sideTractionMax = {2400 * massScale:.0f}, sideTractionMin = {800 * massScale:.0f}}})"
 		for _, p, r, steer in wheels
 	]
-	seatLines = [f"        self:CreateSeat( {vec(p)}, Angle( 0, 270, 10 ), Vector( 0, {length * 0.4:.0f}, 0 ), true )" for p in seats]
+	seatLines = [f"        self:CreateSeat({vec(p)}, Angle(0, 270, 10), Vector(0, {length * 0.4:.0f}, 0), true)" for p in seats]
 	weaponLines, soundLines = [], []
 	for index, (cls, muzzles, delay, damage, weapon) in enumerate(aircraftGuns(skeleton, blk)):
 		files = sounds.get("guns", {}).get(weapon.get("blk"), [])
 		soundName = f"{className}.Gun{index}"
 		if files:
-			soundLines.append(f'sound.Add( {{ name = "{soundName}", channel = CHAN_WEAPON, volume = 1, level = 95, pitch = 100, sound = {{ ' + ", ".join(json.dumps(f"{soundDir}/{stem}.wav") for stem in files) + ' } } )')
+			soundLines.append(f'sound.Add({{name = "{soundName}", channel = CHAN_WEAPON, volume = 1, level = 95, pitch = 100, sound = {{' + ", ".join(json.dumps(f"{soundDir}/{stem}.wav") for stem in files) + '}}})')
 		soundOption = f'SingleShotSound = {json.dumps(soundName)}, ' if files else ""
-		weaponLines.append(f'        self:CreateWeapon( "{cls}", {{ MaxAmmo = {weapon["bullets"]}, ReloadDelay = {weapon["arcadeReload"]:.5f}, FireDelay = {delay:.5f}, Damage = {damage}, {soundOption}ProjectileOffsets = {{ {", ".join(vec(p) for p in muzzles)} }} }} )')
-	surfaceLines = [f'        {{ bone = "{b}", input = "{g}", axis = Vector( {a[0]:.4f}, {a[1]:.4f}, {a[2]:.4f} ), angle = {ang:.1f} }},' for b, g, a, ang in surfaces or []]
+		weaponLines.append(f'        self:CreateWeapon("{cls}", {{MaxAmmo = {weapon["bullets"]}, ReloadDelay = {weapon["arcadeReload"]:.5f}, FireDelay = {delay:.5f}, Damage = {damage}, {soundOption}ProjectileOffsets = {{{", ".join(vec(p) for p in muzzles)}}}}})')
+	surfaceLines = [f'        {{bone = "{b}", input = "{g}", axis = Vector({a[0]:.4f}, {a[1]:.4f}, {a[2]:.4f}), angle = {ang:.1f}}},' for b, g, a, ang in surfaces or []]
 	# Glide's wheels index in creation order
-	spinLines = [f'        {{ bone = "{name}", wheel = {k + 1}, axis = Vector( {a[0]:.4f}, {a[1]:.4f}, {a[2]:.4f} ) }},' for k, (name, *_) in enumerate(wheels) for a in [smdAxis(node(name))]]
+	spinLines = [f'        {{bone = "{name}", wheel = {k + 1}, axis = Vector({a[0]:.4f}, {a[1]:.4f}, {a[2]:.4f})}},' for k, (name, *_) in enumerate(wheels) for a in [smdAxis(node(name))]]
 	# main rotor / propellers spin with power (visual only: Glide's own rotor entities are hidden)
 	nozzleLines = [
-		f'        {{ bone = "{b}", frames = {{ ' + ", ".join(f"{{ Vector( {p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f} ), Angle( {a[0]:.2f}, {a[1]:.2f}, {a[2]:.2f} ) }}" for p, a in frames) + " } },"
+		f'        {{bone = "{b}", frames = {{' + ", ".join(f"{{Vector({p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f}), Angle({a[0]:.2f}, {a[1]:.2f}, {a[2]:.2f})}}" for p, a in frames) + "}},"
 		for b, frames in (nozzlePoses(skeleton, a2d) if a2d else {}).items()
 	]
 	ex = exhausts(skeleton)
@@ -2503,9 +4202,9 @@ def generateAircraftLua(className:str, printName:str, modelPath:str, skeleton, b
 			c = gamePos(n)
 			# Flame-card origins can be inside the fuselage; use the matching physical nozzle.
 			c, r = min(ex, key = lambda e: sum((a - b) ** 2 for a, b in zip(e[0], c))) if ex else (c, 20.0)
-			flameLines.append(f'        {{ bone = "{n.name}", pos = {vec(c)}, radius = {r:.1f} }},')
-	exhaustLines = [f"        {{ pos = {vec((c[0] - 10, c[1], c[2]))}, scale = {r / 12:.2f} }}," for c, r in ex]
-	propLines = [f'        {{ bone = "{n.name}", speed = {1500 if n.name == "prop01_1" else 3000}, axis = Vector( {a[0]:.4f}, {a[1]:.4f}, {a[2]:.4f} ) }},' for n in props for a in [smdAxis(n)]]
+			flameLines.append(f'        {{bone = "{n.name}", pos = {vec(c)}, radius = {r:.1f}}},')
+	exhaustLines = [f"        {{pos = {vec((c[0] - 10, c[1], c[2]))}, scale = {r / 12:.2f}}}," for c, r in ex]
+	propLines = [f'        {{bone = "{n.name}", speed = {1500 if n.name == "prop01_1" else 3000}, axis = Vector({a[0]:.4f}, {a[1]:.4f}, {a[2]:.4f})}},' for n in props for a in [smdAxis(n)]]
 
 	if heli:
 		props_ = {p.name: p for p in props}
@@ -2518,7 +4217,7 @@ def generateAircraftLua(className:str, printName:str, modelPath:str, skeleton, b
 		serverLines = [
 			f"    ENT.MainRotorRadius = {radius(0, 6):.0f}",
 			f"    ENT.TailRotorRadius = {radius(1, 1):.0f}",
-			"    -- the rotor blades are in the chassis model; Glide's rotor entities only do the collisions",
+			"    -- The rotor blades are in the chassis model; Glide's rotor entities only do the collisions",
 			'    ENT.MainRotorModel = "models/hunter/plates/plate.mdl"',
 			'    ENT.MainRotorFastModel = ""',
 			'    ENT.TailRotorModel = "models/hunter/plates/plate.mdl"',
@@ -2531,10 +4230,10 @@ def generateAircraftLua(className:str, printName:str, modelPath:str, skeleton, b
 			"    }",
 			"",
 			"    function ENT:CreateRotors()",
-			"        BaseClass.CreateRotors( self )",
+			"        BaseClass.CreateRotors(self)",
 			"",
-			"        for _, r in ipairs( self.rotors ) do",
-			"            if IsValid( r ) then r:SetNoDraw( true ) end",
+			"        for _, r in ipairs(self.rotors) do",
+			"            if IsValid(r) then r:SetNoDraw(true) end",
 			"        end",
 			"    end",
 		]
@@ -2545,7 +4244,7 @@ def generateAircraftLua(className:str, printName:str, modelPath:str, skeleton, b
 			f"    ENT.ReverseTorque = {2000 * massScale:.0f}",
 			"    ENT.SteerConeMaxSpeed = 900",
 			"    ENT.PlaneParams = {",
-			f"        liftAngularDrag = Vector( {-20 * rot:.0f}, {-70 * rot:.0f}, {-100 * rot:.0f} ), -- (Roll, pitch, yaw)",
+			f"        liftAngularDrag = Vector({-20 * rot:.0f}, {-70 * rot:.0f}, {-100 * rot:.0f}), -- (Roll, pitch, yaw)",
 			f"        maxSpeed = {maxSpeed:.0f},",
 			f"        liftSpeed = {maxSpeed * 0.75:.0f},",
 			f"        engineForce = {engineForce:.0f},",
@@ -2586,20 +4285,23 @@ def generateAircraftLua(className:str, printName:str, modelPath:str, skeleton, b
 	if sounds.get("gear"):
 		gear = {k: json.dumps(f"{soundDir}/{v}.wav") for k, v in sounds["gear"].items()}
 		serverLines += [
-			'    ENT.LandingGearSounds = { [0] = { "" }, [1] = { "" }, [2] = { "" }, [3] = { "" } }',
-			"    function ENT:OnLandingGearStateChange( state )",
+			'    ENT.LandingGearSounds = {[0] = {""}, [1] = {""}, [2] = {""}, [3] = {""}}',
+			"",
+			"    function ENT:OnLandingGearStateChange(state)",
 			"        local moving = state == 1 or state == 3",
+			"",
 			"        if moving then",
-			f'            self:EmitSound( {gear["start"]}, 80, 100, 0.7 )',
-			f'            self.wtGearMotor = self.wtGearMotor or CreateSound( self, {gear["loop"]} )',
-			"            self.wtGearMotor:PlayEx( 0.7, 100 )",
-			"            self:CallOnRemove( \"WTGearMotor\", function( ent )",
+			f'            self:EmitSound({gear["start"]}, 80, 100, 0.7)',
+			f'            self.wtGearMotor = self.wtGearMotor or CreateSound(self, {gear["loop"]})',
+			"            self.wtGearMotor:PlayEx(0.7, 100)",
+			'            self:CallOnRemove("WTGearMotor", function(ent)',
 			"                if ent.wtGearMotor then ent.wtGearMotor:Stop() end",
-			"            end )",
+			"            end)",
 			"        elseif self.wtGearMoving then",
 			"            if self.wtGearMotor then self.wtGearMotor:Stop() end",
-			f'            self:EmitSound( {gear["end"]}, 80, 100, 0.7 )',
+			f'            self:EmitSound({gear["end"]}, 80, 100, 0.7)',
 			"        end",
+			"",
 			"        self.wtGearMoving = moving",
 			"    end",
 		]
@@ -2609,7 +4311,7 @@ def generateAircraftLua(className:str, printName:str, modelPath:str, skeleton, b
 	from util.jetexhaust import rendererLua
 	exhaustTexture = blk.get("exhaustTexture", "")
 	exhaustRenderer = rendererLua(className, exhaustTexture, volume)
-	exhaustFiles = 'AddCSLuaFile( "wt_jet_exhaust/volume.lua" )\n    AddCSLuaFile( "wt_jet_exhaust/exhaust.lua" )' if exhaustTexture else ''
+	exhaustFiles = 'AddCSLuaFile("wt_jet_exhaust/volume.lua")\n    AddCSLuaFile("wt_jet_exhaust/exhaust.lua")' if exhaustTexture else ''
 	weaponBlocks = weaponBlocks or {}
 	weaponInfoLine = f"\n{weaponBlocks['weaponInfo']}" if weaponBlocks.get("weaponInfo") else ""
 	clientSetupBlock = f"\n{weaponBlocks['clientSetup']}\n" if weaponBlocks.get("clientSetup") else ""
@@ -2619,35 +4321,35 @@ def generateAircraftLua(className:str, printName:str, modelPath:str, skeleton, b
 	nozzleCleanup = ""
 	if nozzleModel:
 		nozzleActivate = f'''
-        if IsValid( self.wtNozzleModel ) then self.wtNozzleModel:Remove() end
-        self.wtNozzleModel = ClientsideModel( {json.dumps(nozzleModel)}, RENDERGROUP_OPAQUE )
+        if IsValid(self.wtNozzleModel) then self.wtNozzleModel:Remove() end
+        self.wtNozzleModel = ClientsideModel({json.dumps(nozzleModel)}, RENDERGROUP_OPAQUE)
 
-        if IsValid( self.wtNozzleModel ) then
-            self.wtNozzleModel:SetNoDraw( true )
-            self.wtNozzleModel:SetParent( self )
-            self.wtNozzleModel:SetLocalPos( vector_origin )
-            self.wtNozzleModel:SetLocalAngles( angle_zero )
+        if IsValid(self.wtNozzleModel) then
+            self.wtNozzleModel:SetNoDraw(true)
+            self.wtNozzleModel:SetParent(self)
+            self.wtNozzleModel:SetLocalPos(vector_origin)
+            self.wtNozzleModel:SetLocalAngles(angle_zero)
             self.wtNozzleModel:SetupBones()
         end
 
         self.wtNozzleBones = {{}}
 
-        for _, n in ipairs( NOZZLES ) do
-            self.wtNozzleBones[n.bone] = IsValid( self.wtNozzleModel ) and self.wtNozzleModel:LookupBone( n.bone ) or nil
+        for _, n in ipairs(NOZZLES) do
+            self.wtNozzleBones[n.bone] = IsValid(self.wtNozzleModel) and self.wtNozzleModel:LookupBone(n.bone) or nil
         end'''
 		nozzleAnimate = '''
-            local nozzleBone = self.wtNozzleBones and self.wtNozzleBones[n.bone]
+            local nozzle_bone = self.wtNozzleBones and self.wtNozzleBones[n.bone]
 
-            if IsValid( self.wtNozzleModel ) and nozzleBone then
-                self.wtNozzleModel:ManipulateBonePosition( nozzleBone, LerpVector( t, a[1], b[1] ), false )
-                self.wtNozzleModel:ManipulateBoneAngles( nozzleBone, LerpAngle( t, a[2], b[2] ), false )
+            if IsValid(self.wtNozzleModel) and nozzle_bone then
+                self.wtNozzleModel:ManipulateBonePosition(nozzle_bone, LerpVector(t, a[1], b[1]), false)
+                self.wtNozzleModel:ManipulateBoneAngles(nozzle_bone, LerpAngle(t, a[2], b[2]), false)
             end'''
-		nozzleDraw = '''        if IsValid( self.wtNozzleModel ) then
-            self.wtNozzleModel:SetSkin( self:GetSkin() )
+		nozzleDraw = '''        if IsValid(self.wtNozzleModel) then
+            self.wtNozzleModel:SetSkin(self:GetSkin())
             self.wtNozzleModel:SetupBones()
             self.wtNozzleModel:DrawModel()
         end'''
-		nozzleCleanup = '''        if IsValid( self.wtNozzleModel ) then
+		nozzleCleanup = '''        if IsValid(self.wtNozzleModel) then
             self.wtNozzleModel:Remove()
             self.wtNozzleModel = nil
         end'''
@@ -2655,7 +4357,7 @@ def generateAircraftLua(className:str, printName:str, modelPath:str, skeleton, b
 	drawParts = [p for p in (nozzleDraw, weaponBlocks.get("clientDraw", "")) if p]
 	drawMethod = ""
 	if drawParts:
-		drawMethod = "\n    function ENT:Draw( flags )\n        self:DrawModel( flags )\n\n" + "\n\n".join(drawParts) + "\n    end\n"
+		drawMethod = "\n    function ENT:Draw(flags)\n        self:DrawModel(flags)\n\n" + "\n\n".join(drawParts) + "\n    end\n"
 
 	cleanupParts = [p for p in (nozzleCleanup, weaponBlocks.get("clientCleanup", "")) if p]
 	cleanupMethods = ""
@@ -2664,67 +4366,87 @@ def generateAircraftLua(className:str, printName:str, modelPath:str, skeleton, b
 		indentedCleanup = "\n".join(("    " + line) if line else "" for line in cleanupBody.splitlines())
 		cleanupMethods = (
 			"\n    function ENT:OnDeactivateMisc()\n"
-			"        BaseClass.OnDeactivateMisc( self )\n\n"
+			"        BaseClass.OnDeactivateMisc(self)\n\n"
 			+ cleanupBody +
 			"\n    end\n\n"
-			"    function ENT:OnRemove( fullUpdate )\n"
-			"        if not fullUpdate then\n"
+			"    function ENT:OnRemove(full_update)\n"
+			"        if not full_update then\n"
 			+ indentedCleanup +
 			"\n        end\n\n"
-			"        return BaseClass.OnRemove( self, fullUpdate )\n"
+			"        return BaseClass.OnRemove(self, full_update)\n"
 			"    end\n"
 		)
 
 	serverSetupBlock = f"\n{weaponBlocks['serverSetup']}\n" if weaponBlocks.get("serverSetup") else ""
 	serverCreateFeaturesBlock = f"\n{weaponBlocks['serverCreateFeatures']}" if weaponBlocks.get("serverCreateFeatures") else ""
-	serverWeaponThinkBlock = f"\n{weaponBlocks['serverWeaponThink']}\n" if weaponBlocks.get("serverWeaponThink") else ""
+	serverWeaponThinkBlock = f"\n\n{weaponBlocks['serverWeaponThink']}" if weaponBlocks.get("serverWeaponThink") else ""
 	if heli and sounds.get("helicopter"):
 		clientLines += [
 			'    ENT.StartSound = ""', '    ENT.RotorBeatInterval = 0',
+			'',
 			'    function ENT:OnActivateSounds()',
-			* [f'        self:CreateLoopingSound( "wt_heli_{n}", "{soundDir}/{stem}.wav", 85 ):PlayEx( 0, 100 )' for n, stem in enumerate(sounds["helicopter"])],
+			* [f'        self:CreateLoopingSound("wt_heli_{n}", "{soundDir}/{stem}.wav", 85):PlayEx(0, 100)' for n, stem in enumerate(sounds["helicopter"])],
 			'    end',
+			'',
 			'    function ENT:OnUpdateSounds()',
-			'        local power = math.Clamp( self:GetPower(), 0, 1.2 )',
-			'        local vol = Glide.Config.GetVolume( "aircraftVolume" ) * math.Clamp( power, 0, 1 )',
-			'        for id, snd in pairs( self.sounds ) do',
-			'            if string.StartWith( id, "wt_heli_" ) then',
-			'                snd:ChangePitch( math.Clamp( power * 100, 1, 120 ) )',
-			'                snd:ChangeVolume( vol )',
-			'            end', '        end',
+			'        local power = Clamp(self:GetPower(), 0, 1.2)',
+			'        local vol = Glide.Config.GetVolume("aircraftVolume") * Clamp(power, 0, 1)',
+			'',
+			'        for id, snd in pairs(self.sounds) do',
+			'            if string.StartWith(id, "wt_heli_") then',
+			'                snd:ChangePitch(Clamp(power * 100, 1, 120))',
+			'                snd:ChangeVolume(vol)',
+			'            end',
+			'        end',
+			'',
 			'        local dying = self:GetIsEngineDying() and LocalPlayer():GlideGetVehicle() == self',
+			'',
 			'        if dying and not self.sounds.engineWarning and self.EngineFailSound ~= "" then',
-			'            self:CreateLoopingSound( "engineWarning", self.EngineFailSound, 130 ):PlayEx( self.EngineFailVolume, 130 )',
+			'            self:CreateLoopingSound("engineWarning", self.EngineFailSound, 130):PlayEx(self.EngineFailVolume, 130)',
 			'        elseif not dying and self.sounds.engineWarning then',
-			'            self.sounds.engineWarning:Stop()', '            self.sounds.engineWarning = nil',
-			'        end', '    end', '']
+			'            self.sounds.engineWarning:Stop()',
+			'            self.sounds.engineWarning = nil',
+			'        end',
+			'    end',
+		]
 	if sounds.get("engine") and not heli:
 		clientLines += [f'    ENT.{key} = ""' for key in ("StartSound", "DistantSoundPath", "PropSoundPath", "EngineSoundPath", "ExhaustSoundPath", "ThrustSound")]
 		clientLines += [
+			"",
 			"    function ENT:OnActivateSounds()",
-			* [f'        self:CreateLoopingSound( "wt_{k}", "{soundDir}/{v}.wav", 90 ):PlayEx( 0, 100 )' for k, v in sounds["engine"].items()],
+			* [f'        self:CreateLoopingSound("wt_{k}", "{soundDir}/{v}.wav", 90):PlayEx(0, 100)' for k, v in sounds["engine"].items()],
 			"    end",
+			"",
 			"    function ENT:OnUpdateSounds()",
-			"        BaseClass.OnUpdateSounds( self )",
+			"        BaseClass.OnUpdateSounds(self)",
+			"",
 			"        local p = self:GetPower()",
-			"        local thrust = math.Clamp( p - 1, 0, 1 )",
-			"        local wep = math.Clamp( ( thrust - 0.8 ) / 0.2, 0, 1 )",
-			'        local volume = math.Clamp( p, 0, 1 ) * Glide.Config.GetVolume( "aircraftVolume" )',
-			"        local weights = { idle = 1 - thrust, full = thrust * ( 1 - wep ), wep = wep }",
-			"        for key, weight in pairs( weights ) do",
+			"        local thrust = Clamp(p - 1, 0, 1)",
+			"        local wep = Clamp((thrust - 0.8) / 0.2, 0, 1)",
+			'        local volume = Clamp(p, 0, 1) * Glide.Config.GetVolume("aircraftVolume")',
+			"        local weights = {idle = 1 - thrust, full = thrust * (1 - wep), wep = wep}",
+			"",
+			"        for key, weight in pairs(weights) do",
 			'            local snd = self.sounds["wt_" .. key]',
+			"",
 			"            if snd then",
-			"                snd:ChangePitch( 100 )",
-			"                snd:ChangeVolume( volume * weight )",
+			"                snd:ChangePitch(100)",
+			"                snd:ChangeVolume(volume * weight)",
 			"            end",
 			"        end",
 			"    end",
 		]
 
 	headerExtras = "\n".join(block for block in (nl.join(typeLines), nl.join(soundLines)) if block)
-	headerExtras = f"\n{headerExtras}\n" if headerExtras else ""
+	headerExtras = f"\n{headerExtras}" if headerExtras else ""
 	clientBlock = f"\n{nl.join(clientLines)}" if clientLines else ""
 	exhaustBlock = f"{nl.join('    ' + line for line in exhaustFiles.splitlines())}\n" if exhaustFiles else ""
+	def _luaTable(rows):
+		return "{\n" + nl.join(rows) + "\n    }" if rows else "{}"
+	featureBlocks = [b for b in (inertiaLine, nl.join(seatLines), nl.join(weaponLines), serverCreateFeaturesBlock.lstrip("\n"), nl.join(wheelLines)) if b]
+	featureBody = "\n\n".join(featureBlocks)
+	if featureBody:
+		featureBody += "\n\n"
 
 	return f'''AddCSLuaFile()
 
@@ -2736,62 +4458,55 @@ ENT.PrintName = "{printName}"
 ENT.GlideCategory = "War Thunder"
 ENT.ChassisModel = "{modelPath}"{weaponInfoLine}{headerExtras}
 
-DEFINE_BASECLASS( "{base}" )
+DEFINE_BASECLASS("{base}")
+
+local IsValid = IsValid
+local Clamp = math.Clamp
+local Max = math.max
+local Min = math.min
 
 -- Glide's spawn menu only lists categories registered here
-list.Set( "GlideCategories", "War Thunder", {{ name = "War Thunder", icon = "glide/icons/tank.png" }} )
+list.Set("GlideCategories", "War Thunder", {{name = "War Thunder", icon = "glide/icons/tank.png"}})
 
 if CLIENT then
-    ENT.CameraOffset = Vector( {-length * 1.2:.0f}, 0, {length * 0.2:.0f} )
+    ENT.CameraOffset = Vector({-length * 1.2:.0f}, 0, {length * 0.2:.0f})
     ENT.WTHideCrew = false{clientBlock}{clientSetupBlock}
 
-    -- the crew sits inside the cockpit
-    hook.Add( "PrePlayerDraw", "WTGlide.HideCrew", function( ply )
+    -- The crew sits inside the cockpit
+    hook.Add("PrePlayerDraw", "WTGlide.HideCrew", function(ply)
         local vehicle = ply:GlideGetVehicle()
 
-        if IsValid( vehicle ) and vehicle.WTHideCrew then return true end
-    end )
+        if IsValid(vehicle) and vehicle.WTHideCrew then return true end
+    end)
 
     -- bone = turns by `angle` degrees around `axis` at full input (bones are the model's axes, Y up)
-    local SURFACES = {{
-{nl.join(surfaceLines)}
-    }}
+    local SURFACES = {_luaTable(surfaceLines)}
 
-    local WHEELS = {{
-{nl.join(spinLines)}
-    }}
+    local WHEELS = {_luaTable(spinLines)}
 
-    local PROPS = {{
-{nl.join(propLines)}
-    }}
+    local PROPS = {_luaTable(propLines)}
 
-    -- bone pose (offset, angles) at evenly spaced War Thunder p_nozzle values 0..1
-    local NOZZLES = {{
-{nl.join(nozzleLines)}
-    }}
+    -- Bone pose (offset, angles) at evenly spaced War Thunder p_nozzle values 0..1
+    local NOZZLES = {_luaTable(nozzleLines)}
 
     -- Native nozzle positions; the original cards are hidden and the plume is a three-dimensional mesh.
-    local FLAMES = {{
-{nl.join(flameLines)}
-    }}
+    local FLAMES = {_luaTable(flameLines)}
 
     -- Glide afterburner effects at the jet nozzles, for jets without flame meshes
-    local EXHAUSTS = {{
-{nl.join(exhaustLines)}
-    }}
+    local EXHAUSTS = {_luaTable(exhaustLines)}
 
     ENT.ExhaustPositions = {{}}
     ENT.EngineFireOffsets = {{}}
 
-    for _, e in ipairs( EXHAUSTS ) do
+    for _, e in ipairs(EXHAUSTS) do
         ENT.ExhaustPositions[#ENT.ExhaustPositions + 1] = e.pos
-        ENT.EngineFireOffsets[#ENT.EngineFireOffsets + 1] = {{ offset = e.pos, angle = Angle( 270, 0, 0 ), scale = e.scale * 0.5 }}
+        ENT.EngineFireOffsets[#ENT.EngineFireOffsets + 1] = {{offset = e.pos, angle = Angle(270, 0, 0), scale = e.scale * 0.5}}
     end
 
     local Effect = util.Effect
 
     function ENT:OnUpdateParticles()
-        BaseClass.OnUpdateParticles( self )
+        BaseClass.OnUpdateParticles(self)
 
         local power = self:GetPower()
         if power < 0.5 or #FLAMES > 0 then return end
@@ -2799,118 +4514,118 @@ if CLIENT then
         local throttle = self:GetThrottle()
         local eff = EffectData()
 
-        for _, e in ipairs( EXHAUSTS ) do
-            eff:SetEntity( self )
-            eff:SetOrigin( self:LocalToWorld( e.pos ) )
-            eff:SetAngles( self:GetAngles() )
-            eff:SetScale( e.scale )
-            eff:SetMagnitude( power )
-            Effect( "glide_afterburner", eff, true )
+        for _, e in ipairs(EXHAUSTS) do
+            eff:SetEntity(self)
+            eff:SetOrigin(self:LocalToWorld(e.pos))
+            eff:SetAngles(self:GetAngles())
+            eff:SetScale(e.scale)
+            eff:SetMagnitude(power)
+            Effect("glide_afterburner", eff, true)
 
             if throttle > 0.1 then
-                eff:SetMagnitude( throttle * power )
-                eff:SetRadius( 15 * e.scale )
-                Effect( "glide_afterburner_flame", eff, true )
+                eff:SetMagnitude(throttle * power)
+                eff:SetRadius(15 * e.scale)
+                Effect("glide_afterburner_flame", eff, true)
             end
         end
     end
 
-    local VOLUME = util.JSONToTable( [=[{volumeLua}]=] )
+    local VOLUME = util.JSONToTable([=[{volumeLua}]=])
+
 {exhaustRenderer}
-
     -- thrust -> p_nozzle
-    local NOZZLE_MAP = {{ {", ".join(f"{{ {a}, {b} }}" for a, b in NOZZLE_MAP)} }}
+    local NOZZLE_MAP = {{{", ".join(f"{{{a}, {b}}}" for a, b in NOZZLE_MAP)}}}
 
-    local function NozzleParam( x )
+    local function NozzleParam(x)
         if x <= NOZZLE_MAP[1][1] then return NOZZLE_MAP[1][2] end
 
         for i = 2, #NOZZLE_MAP do
             local a, b = NOZZLE_MAP[i - 1], NOZZLE_MAP[i]
-            if x <= b[1] then return Lerp( ( x - a[1] ) / ( b[1] - a[1] ), a[2], b[2] ) end
+            if x <= b[1] then return Lerp((x - a[1]) / (b[1] - a[1]), a[2], b[2]) end
         end
 
         return NOZZLE_MAP[#NOZZLE_MAP][2]
     end
 
     function ENT:OnActivateMisc()
-        BaseClass.OnActivateMisc( self )
+        BaseClass.OnActivateMisc(self)
 
         local mins, maxs = self:GetRenderBounds()
-        local reach = ( VOLUME.maxHeight or 0 ) * {VERTEX_SCALE}
-        self:SetRenderBounds( mins - Vector( reach, 40, 40 ), maxs + Vector( 0, 40, 40 ) )
+        local reach = (VOLUME.maxHeight or 0) * {VERTEX_SCALE}
+        self:SetRenderBounds(mins - Vector(reach, 40, 40), maxs + Vector(0, 40, 40))
         self.wtBones = {{}}
 
-        for _, list in ipairs( {{ SURFACES, WHEELS, PROPS, NOZZLES, FLAMES }} ) do
-            for _, b in ipairs( list ) do
-                self.wtBones[b.bone] = self:LookupBone( b.bone )
+        for _, bone_list in ipairs({{SURFACES, WHEELS, PROPS, NOZZLES, FLAMES}}) do
+            for _, b in ipairs(bone_list) do
+                self.wtBones[b.bone] = self:LookupBone(b.bone)
             end
         end
 
         self.wtPropSpin = 0{nozzleActivate}
     end
 {drawMethod}{cleanupMethods}
-
     local ang = Angle()
 
-    local function Turn( self, bone, axis, degrees )
+    local function Turn(self, bone, axis, degrees)
         bone = self.wtBones[bone]
         if not bone then return end
 
         ang:Zero()
-        ang:RotateAroundAxis( axis, degrees )
-        self:ManipulateBoneAngles( bone, ang, false )
+        ang:RotateAroundAxis(axis, degrees)
+        self:ManipulateBoneAngles(bone, ang, false)
     end
 
     function ENT:OnUpdateAnimations()
         if not self.wtBones then return end
 
-        for _, s in ipairs( SURFACES ) do
+        for _, s in ipairs(SURFACES) do
             local getter = self[s.input]
-            Turn( self, s.bone, s.axis, getter and getter( self ) * s.angle or 0 )
+            Turn(self, s.bone, s.axis, getter and getter(self) * s.angle or 0)
         end
 
-        for _, w in ipairs( WHEELS ) do
-            Turn( self, w.bone, w.axis, self:GetWheelSpin( w.wheel ) or 0 )
+        for _, w in ipairs(WHEELS) do
+            Turn(self, w.bone, w.axis, self:GetWheelSpin(w.wheel) or 0)
         end
 
-        self.wtPropSpin = ( self.wtPropSpin + self:GetPower() * FrameTime() ) % 360
+        self.wtPropSpin = (self.wtPropSpin + self:GetPower() * FrameTime()) % 360
 
-        for _, p in ipairs( PROPS ) do
-            Turn( self, p.bone, p.axis, ( self.wtPropSpin * p.speed ) % 360 )
+        for _, p in ipairs(PROPS) do
+            Turn(self, p.bone, p.axis, (self.wtPropSpin * p.speed) % 360)
         end
 
         -- Glide's plane power spools smoothly: 0 off, 1 idle, 2 full throttle (the throttle itself is the raw key input).
         -- The nozzle glows while the engine runs, the plume grows over the last fifth of thrust. Helicopters keep theirs hidden.
         local power = self.GetThrottle and self:GetPower() or 0
-        local thrust = math.Clamp( power - 1, 0, 1 )
+        local thrust = Clamp(power - 1, 0, 1)
         self.wtThrust = thrust
-        self.wtGlow = math.Clamp( power, 0, 1 ) * ( 0.25 + 0.75 * thrust )
-        local targetFlame = math.Clamp( ( thrust - 0.8 ) * 5, 0, 1 )
-        local easing = targetFlame > ( self.wtFlameScale or 0 ) and VOLUME.preNominalEasingParams or VOLUME.postNominalEasingParams
-        local seconds = math.max( ( easing or {{}} ).animationTime or 0.2, 0.01 )
-        self.wtFlameScale = math.Approach( self.wtFlameScale or 0, targetFlame, FrameTime() / seconds )
+        self.wtGlow = Clamp(power, 0, 1) * (0.25 + 0.75 * thrust)
 
-        for _, f in ipairs( FLAMES ) do -- DrawTranslucent draws them instead
+        local target_flame = Clamp((thrust - 0.8) * 5, 0, 1)
+        local easing = target_flame > (self.wtFlameScale or 0) and VOLUME.preNominalEasingParams or VOLUME.postNominalEasingParams
+        local seconds = Max((easing or {{}}).animationTime or 0.2, 0.01)
+        self.wtFlameScale = math.Approach(self.wtFlameScale or 0, target_flame, FrameTime() / seconds)
+
+        for _, f in ipairs(FLAMES) do -- DrawTranslucent draws them instead
             local bone = self.wtBones[f.bone]
-            if bone then self:ManipulateBoneScale( bone, vector_origin ) end
+            if bone then self:ManipulateBoneScale(bone, vector_origin) end
         end
 
         if #NOZZLES == 0 then return end
 
-        local f = NozzleParam( thrust ) * ( {NOZZLE_SAMPLES} - 1 )
+        local f = NozzleParam(thrust) * ({NOZZLE_SAMPLES} - 1)
         if f == self.wtNozzle then return end
         self.wtNozzle = f
 
-        local i = math.min( math.floor( f ), {NOZZLE_SAMPLES} - 2 )
+        local i = Min(math.floor(f), {NOZZLE_SAMPLES} - 2)
         local t = f - i
 
-        for _, n in ipairs( NOZZLES ) do
+        for _, n in ipairs(NOZZLES) do
             local bone = self.wtBones[n.bone]
             local a, b = n.frames[i + 1], n.frames[i + 2]
 
             if bone then
-                self:ManipulateBonePosition( bone, LerpVector( t, a[1], b[1] ), false )
-                self:ManipulateBoneAngles( bone, LerpAngle( t, a[2], b[2] ), false )
+                self:ManipulateBonePosition(bone, LerpVector(t, a[1], b[1]), false)
+                self:ManipulateBoneAngles(bone, LerpAngle(t, a[2], b[2]), false)
             end{nozzleAnimate}
         end
     end
@@ -2918,36 +4633,30 @@ end
 
 if SERVER then
 {exhaustBlock}    ENT.ChassisMass = {mass:.0f}
-    ENT.SpawnPositionOffset = Vector( 0, 0, 60 )
+    ENT.SpawnPositionOffset = Vector(0, 0, 60)
     ENT.HasLandingGear = {"true" if a2d else "false"} -- gear_up/gear_down sequences baked from the War Thunder animation
 {nl.join(serverLines)}{serverSetupBlock}
 
-    -- the camo is in the textures, skip Glide's random paint
+    -- The camo is in the textures, skip Glide's random paint
     function ENT:GetSpawnColor()
-        return Color( 255, 255, 255 )
+        return Color(255, 255, 255)
     end
 
     function ENT:CreateFeatures()
-{inertiaLine}
-{nl.join(seatLines)}
-{nl.join(weaponLines)}{serverCreateFeaturesBlock}
-
-{nl.join(wheelLines)}
-
-        -- the model's own gear shows the wheels
-        for _, w in ipairs( self.wheels ) do
-            Glide.HideEntity( w, true )
+{featureBody}        -- The model's own gear shows the wheels
+        for _, w in ipairs(self.wheels) do
+            Glide.HideEntity(w, true)
         end
 
-        -- spawn with the gear down (the bind pose has it retracted)
+        -- Spawn with the gear down (the bind pose has it retracted)
         if self.HasLandingGear then
-            self:ResetSequence( "gear_down" )
+            self:ResetSequence("gear_down")
         end
     end{serverWeaponThinkBlock}
 end
 '''
 
-def writeAddon(addonDir:str, className:str, printName:str, modelPath:str, skeleton, blk:dict, tracks:dict = None, options:dict = None, gameRoot:str = None, a2d = None, surfaces:list = None, vtfCmd:str = None, nozzleModel:str = None, loadout:list = None, labels:dict = None, smoke:dict = None):
+def writeAddon(addonDir:str, className:str, printName:str, modelPath:str, skeleton, blk:dict, tracks:dict = None, options:dict = None, gameRoot:str = None, a2d = None, surfaces:list = None, vtfCmd:str = None, nozzleModel:str = None, loadout:list = None, labels:dict = None, smoke:dict = None, shell:dict = None):
 	entDir = path.join(addonDir, "lua", "entities")
 	makedirs(entDir, exist_ok = True)
 	sounds = {}
@@ -2988,7 +4697,7 @@ def writeAddon(addonDir:str, className:str, printName:str, modelPath:str, skelet
 		manualYaw = manualTraverseSpeed(gameRoot) if gameRoot else MANUAL_TRAVERSE
 
 		with open(path.join(entDir, f"{className}.lua"), "w", encoding = "utf-8") as f:
-			f.write(generateLua(className, printName, modelPath, skeleton, blk, tracks, options, sounds, manualYaw, smoke))
+			f.write(generateLua(className, printName, modelPath, skeleton, blk, tracks, options, sounds, manualYaw, smoke, shell))
 
 	with open(path.join(addonDir, "addon.json"), "w", encoding = "utf-8") as f:
 		json.dump({"title": f"[Glide] {printName}", "type": "entity", "tags": ["fun"], "ignore": []}, f, indent = 4)

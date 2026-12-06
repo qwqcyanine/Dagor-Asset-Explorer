@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "dae"))
 from parse.realres import Model, SMD, SourceModel, bindNode
-from util.glide import GLIDE_KEEP_BONES, TRACK_R_SUFFIX, defaultOptions, gearbox, generateLua, glideCollisionNodes, splitTrackMaterials, tankMassCenter, tankSuspension, turretLimits
+from util.glide import GLIDE_KEEP_BONES, TRACK_R_SUFFIX, defaultOptions, gearbox, generateLua, glideCollisionNodes, resolveShellMesh, splitTrackMaterials, tankCannonStats, tankKeepBones, tankMassCenter, tankSuspension, turretLimits, wheelLoadFactors
 
 
 def track(mdl:Model, name:str, mat:str, vPerMeter:float):
@@ -98,9 +98,9 @@ class GlideTest(unittest.TestCase):
             def getNodes(self): return self.nodes
         lua = generateLua("wt_x", "x", "models/wt_glide/x.mdl", Skeleton(), None, options = {"mass": 40000, "singleFlow": False})
         # wheels at 16 units: mounts sit the bump travel (9) higher; springs carry the weight with 5 units of sag
-        self.assertIn("CreateWheel( Vector( 80.0, 56.0, 25.0 )", lua)
-        self.assertIn("SetSuspensionLength( 14.0 )", lua)
-        self.assertIn("SetSpringStrength( 12000 )", lua) # 40000 kg * 9 / (6 wheels * 5 units)
+        self.assertIn("CreateWheel(Vector(80.0, 56.0, 25.0)", lua)
+        self.assertIn("SetSuspensionLength(14.0)", lua)
+        self.assertIn("SetSpringStrength(12000)", lua) # 40000 kg * 9 / (6 wheels * 5 units)
         self.assertIn("ENT.WTSingleFlow = false", lua)
 
     def test_wheeled_vehicle_steers_its_axles(self):
@@ -123,14 +123,14 @@ class GlideTest(unittest.TestCase):
             "steeringDeflection": {"wheel_l_01": 27.0, "wheel_r_01": 27.0, "steeringTau": 1e6}}}}
         lua = generateLua("wt_x", "x", "models/wt_glide/x.mdl", Skeleton(), blk)
 
-        self.assertEqual(lua.count("steerMultiplier = 1.0 }"), 2)
-        self.assertEqual(lua.count("steerMultiplier = 0.0 }"), 2) # the trailing-arm back wheels are found too
-        self.assertIn("SetMaxSteerAngle( 27.0 )", lua)
+        self.assertEqual(lua.count("steerMultiplier = 1.0}"), 2)
+        self.assertEqual(lua.count("steerMultiplier = 0.0}"), 2) # the trailing-arm back wheels are found too
+        self.assertIn("SetMaxSteerAngle(27.0)", lua)
         self.assertIn("ENT.CanTurnInPlace = false", lua)
         self.assertNotIn("surfaceResistance", lua) # tyres keep Glide's rolling resistance
-        self.assertIn('{ spin = "wheel_l_01", steer = "bone_wheel_l_01", wheel = 1, angle = 27.0 }', lua)
-        self.assertIn('{ spin = "wheel_r_03", steer = "bone_wheel_r_back_03", wheel = 4, angle = 0.0 }', lua)
-        self.assertIn('{ bone = "bone_suspension_l_back_03", wheel = 2 }', lua)
+        self.assertIn('{spin = "wheel_l_01", steer = "bone_wheel_l_01", wheel = 1, angle = 27.0}', lua)
+        self.assertIn('{spin = "wheel_r_03", steer = "bone_wheel_r_back_03", wheel = 4, angle = 0.0}', lua)
+        self.assertIn('{bone = "bone_suspension_l_back_03", wheel = 2}', lua)
 
     def test_lua_lists_track_materials(self):
         class Skeleton:
@@ -142,14 +142,26 @@ class GlideTest(unittest.TestCase):
         self.assertNotIn('"models/wt_glide/x/m"', lua)
 
     def test_gearbox_from_blk(self):
-        blk = {"VehiclePhys": {"engine": {"horsePowers": 1250.0, "maxRPM": 3000.0, "minRPM": 1500.0},
-            "mechanics": {"gearRatios": {"ratio": [-6.36, 0.0, 4.38, 3.5, 1.0]}}}}
-        gears, rev, force, rise = gearbox(blk, {"maxFwdSpeed": 75.0, "maxRevSpeed": 10.0})
-        self.assertEqual(gears, [4.38, 3.5, 1.0])
-        self.assertAlmostEqual(rev, 7.5)
+        blk = {"VehiclePhys": {
+            "engine": {"horsePowers": 1250.0, "maxRPM": 3000.0, "minRPM": 1500.0, "type": "gasturbine"},
+            "mechanics": {"gearRatios": {"ratio": [-6.36, -2.5, 0.0, 4.38, 3.5, 1.0]}},
+        }}
+        fwd, rev, force, spec = gearbox(blk, {"maxFwdSpeed": 75.0, "maxRevSpeed": 10.0})
+        self.assertEqual(fwd, [4.38, 3.5, 1.0])
+        self.assertEqual(len(rev), 2)
+        self.assertAlmostEqual(rev[-1], 7.5)
+        self.assertAlmostEqual(rev[0] / rev[1], 6.36 / 2.5, places=4)
         self.assertAlmostEqual(force, 1250 * 745.7 / (75 / 3.6)) # rated power at top speed
-        self.assertEqual(rise, 2.0) # constant power from 3000 down to 1500 rpm
-        self.assertEqual(gearbox(None, {"maxFwdSpeed": 60.0, "maxRevSpeed": 15.0}), ([3.0], 12.0, None, 1.0))
+        self.assertEqual(spec["minRPM"], 1500.0)
+        self.assertEqual(spec["maxRPM"], 3000.0)
+        self.assertEqual(spec["torqFormula"], (-0.144, -0.819, 1.963))
+
+        # No-blk fallback keeps clean default gears & diesel torque curve
+        fbFwd, fbRev, fbForce, fbSpec = gearbox(None, {"maxFwdSpeed": 60.0, "maxRevSpeed": 15.0})
+        self.assertEqual(fbFwd, [3.0])
+        self.assertEqual(fbRev, [12.0])
+        self.assertIsNone(fbForce)
+        self.assertEqual(fbSpec["torqFormula"], (-1.30, 1.85, 0.45))
 
     def test_bind_node_from_inverse_bind_matrix(self):
         class Node:
@@ -223,18 +235,18 @@ class GlideTest(unittest.TestCase):
             def getNodeByName(self, name): return next((n for n in nodes if n.name == name), None)
             def getNodes(self): return nodes
         lua = generateLua("wt_x", "x", "models/wt_glide/x.mdl", Skeleton(), blk)
-        self.assertIn("1.660 * math.cos( math.rad( wtYaw ) )", lua)
-        self.assertIn("if wtYaw >= lim[1] and wtYaw <= lim[2] then", lua)
-        self.assertIn("gunPitch[1] = turretAng[1] - 1.660 * math.cos( math.rad( turretAng[2] ) )", lua)
-        self.assertIn("ang[2] = -( turretAng[1] - 1.660 * math.cos( math.rad( turretAng[2] ) ) )", lua)
-        self.assertIn("BoneTurretAngles( turretAng[2] )", lua)
-        self.assertIn("TurretAngles( turretAng[2] )", lua)
-        self.assertIn("self:SetRenderBounds( mins, maxs )", lua)
+        self.assertIn("1.660 * math.cos(math.rad(wt_yaw))", lua)
+        self.assertIn("if wt_yaw >= lim[1] and wt_yaw <= lim[2] then", lua)
+        self.assertIn("gun_pitch[1] = turret_ang[1] - 1.660 * math.cos(math.rad(turret_ang[2]))", lua)
+        self.assertIn("ang[2] = -(turret_ang[1] - 1.660 * math.cos(math.rad(turret_ang[2])))", lua)
+        self.assertIn("BoneTurretAngles(turret_ang[2])", lua)
+        self.assertIn("TurretAngles(turret_ang[2])", lua)
+        self.assertIn("self:SetRenderBounds(mins, maxs)", lua)
         self.assertIn("self:MarkShadowAsDirty()", lua)
 
         casemate = {"commonWeapons": {"Weapon": [{"limits": {"yaw": (-3.0, 7.0), "pitch": (-3.0, 22.0)}}]}}
         lua_cm = generateLua("wt_cm", "cm", "models/wt_glide/cm.mdl", Skeleton(), casemate)
-        self.assertIn("local yawMin, yawMax = -7.0, 3.0", lua_cm)
+        self.assertIn("local yaw_min, yaw_max = -7.0, 3.0", lua_cm)
 
     def test_tracked_uses_middle_wheel_and_caps_forward_traction(self):
         class Node:
@@ -257,39 +269,40 @@ class GlideTest(unittest.TestCase):
                           {"l": (["m"], 0.05), "r": (["m_r"], 0.05)}, options = {"mass": 40000})
         # middle unsteered road wheels (2 and 5), not steered corner wheels (1 and 4)
         self.assertEqual(lua.count("self:CreateWheel("), 6)
-        self.assertIn('{ wheel = 2, scale =', lua)
-        self.assertIn('{ wheel = 5, scale =', lua)
-        self.assertIn('{ spin = "bone_wheel_l_01", steer = "bone_wheel_l_01", wheel = 2, angle = 0.0 }', lua)
-        self.assertIn('{ spin = "bone_wheel_r_01", steer = "bone_wheel_r_01", wheel = 5, angle = 0.0 }', lua)
-        self.assertIn('{ spin = "wheel_l_drive", steer = "", wheel = 2, angle = 0.0 }', lua)
-        self.assertIn('{ spin = "wheel_l_front", steer = "", wheel = 2, angle = 0.0 }', lua)
-        self.assertIn('{ spin = "wheel_l_top_01", steer = "", wheel = 2, angle = 0.0 }', lua)
-        self.assertIn('{ spin = "wheel_r_drive", steer = "", wheel = 5, angle = 0.0 }', lua)
+        self.assertIn('{wheel = 2, scale =', lua)
+        self.assertIn('{wheel = 5, scale =', lua)
+        self.assertIn('{spin = "bone_wheel_l_01", steer = "bone_wheel_l_01", wheel = 2, angle = 0.0}', lua)
+        self.assertIn('{spin = "bone_wheel_r_01", steer = "bone_wheel_r_01", wheel = 5, angle = 0.0}', lua)
+        self.assertIn('{spin = "wheel_l_drive", steer = "", wheel = 2, angle = 0.0}', lua)
+        self.assertIn('{spin = "wheel_l_front", steer = "", wheel = 2, angle = 0.0}', lua)
+        self.assertIn('{spin = "wheel_l_top_01", steer = "", wheel = 2, angle = 0.0}', lua)
+        self.assertIn('{spin = "wheel_r_drive", steer = "", wheel = 5, angle = 0.0}', lua)
         wheeled_lua = generateLua("wt_w", "w", "models/wt_glide/w.mdl", Skeleton(), {"VehiclePhys": {"mechanics": {"tracked": False}}})
         self.assertNotIn("wheel_l_drive", wheeled_lua)
         # 40000 kg -> massScale 2.0, 6 wheels -> perWheel 1.0 -> 16000 * 2.0 * 1.0 = 32000 (~0.53g)
-        self.assertIn("SetForwardTractionMax( 32000 )", lua)
-        self.assertIn("if w:GetRPM() < -maxRPM then w:SetRPM( -maxRPM ) end", lua)
-        self.assertIn("w.state.traceData.mins = Vector( -s, -s, 0 )", lua)
-        self.assertIn("function ENT:EngineThink( dt, selfTbl )", lua)
-        self.assertIn("function ENT:UpdateSteering( dt, selfTbl )", lua)
+        self.assertIn("SetForwardTractionMax(32000)", lua)
+        self.assertIn("if w:GetRPM() < -max_rpm then w:SetRPM(-max_rpm) end", lua)
+        self.assertIn("w.state.traceData.mins = Vector(-s, -s, 0)", lua)
+        self.assertIn("function ENT:EngineThink(dt, self_tbl)", lua)
+        self.assertIn("function ENT:UpdateSteering(dt, self_tbl)", lua)
 
         six = [Node(f"bone_wheel_{s}_{i:02d}", x, 0.4, z) for s, z in (("l", 1.4), ("r", -1.4)) for i, x in enumerate((3, 2, 1, 0, -1, -2), 1)]
         six_lua = generateLua("wt_x6", "x6", "models/wt_glide/x6.mdl",
             type("S", (), {"getNodeByName": lambda self, n: None, "getNodes": lambda self: six})(),
             {"VehiclePhys": {"mechanics": {"neutralGearRatio": 7.5, "gearRatios": {"ratio": [-6.0, 0.0, 7.5, 0.8]}}}})
-        self.assertEqual(six_lua.count("steerMultiplier = 0.5 } ):SetSoundsEnabled( false )"), 2)
-        self.assertEqual(six_lua.count("steerMultiplier = -0.5 } ):SetSoundsEnabled( false )"), 2)
+        self.assertEqual(six_lua.count("steerMultiplier = 0.5}):SetSoundsEnabled(false)"), 2)
+        self.assertEqual(six_lua.count("steerMultiplier = -0.5}):SetSoundsEnabled(false)"), 2)
         # 6-wheel sides pick the unsteered middle wheel (index 3 -> wheels 4 and 10), not i=1 (steerMultiplier=0.5)
-        self.assertIn('{ spin = "bone_wheel_l_01", steer = "bone_wheel_l_01", wheel = 4, angle = 0.0 }', six_lua)
-        self.assertIn('{ spin = "bone_wheel_r_01", steer = "bone_wheel_r_01", wheel = 10, angle = 0.0 }', six_lua)
-        self.assertIn("function ENT:SwitchGear( index, _cooldown )", six_lua)
-        self.assertIn("self.switchCD = 0", six_lua)
-        self.assertIn("local ratio = selfTbl.isTurningInPlace and 7.50 or selfTbl.gearRatios[gear]", six_lua)
-        self.assertIn("if selfTbl.WTTracked and selfTbl.isTurningInPlace then", six_lua)
-        self.assertNotIn("if selfTbl.WTTracked and selfTbl.isTurningInPlace and selfTbl.WTSingleFlow then", six_lua)
+        self.assertIn('{spin = "bone_wheel_l_01", steer = "bone_wheel_l_01", wheel = 4, angle = 0.0}', six_lua)
+        self.assertIn('{spin = "bone_wheel_r_01", steer = "bone_wheel_r_01", wheel = 10, angle = 0.0}', six_lua)
+        self.assertIn("function ENT:SwitchGear(index, cooldown)", six_lua)
+        self.assertIn("function ENT:AutoGearSwitch(throttle, self_tbl)", six_lua)
+        self.assertIn("local WT_NEUTRAL_RATIO = 7.50", six_lua)
+        self.assertIn("local ratio = self_tbl.isTurningInPlace and WT_NEUTRAL_RATIO or (ratios and ratios[gear] or 1)", six_lua)
+        self.assertIn("if self_tbl.WTTracked and self_tbl.isTurningInPlace then", six_lua)
+        self.assertNotIn("if self_tbl.WTTracked and self_tbl.isTurningInPlace and self_tbl.WTSingleFlow then", six_lua)
         self.assertIn("state.sideTractionMult = state.sideTractionMult * 0.15", six_lua)
-        self.assertLess(six_lua.index("if w:GetRPM() < -maxRPM then"), six_lua.index("avSum[side] = avSum[side] + w.state.angularVelocity"))
+        self.assertLess(six_lua.index("if w:GetRPM() < -max_rpm then"), six_lua.index("av_sum[side] = av_sum[side] + w.state.angularVelocity"))
 
     def test_tank_mass_center_and_qc_emission(self):
         from types import SimpleNamespace as NS
@@ -330,16 +343,16 @@ class GlideTest(unittest.TestCase):
                 },
             },
         }
-        self.assertEqual(tankSuspension(blk), (12.0, 20.0, 52.0))
-        self.assertEqual(tankSuspension(blk, 14), (12.0, 20.0, 56.1))
+        self.assertEqual(tankSuspension(blk), (12.0, 20.0, 71.8))
+        self.assertEqual(tankSuspension(blk, 14), (12.0, 20.0, 75.5))
         opts = defaultOptions(blk)
         self.assertEqual(opts["suspensionSag"], 12.0)
-        self.assertEqual(opts["suspensionDamping"], 52.0)
+        self.assertEqual(opts["suspensionDamping"], 71.8)
 
         app = QApplication.instance() or QApplication([])
         dlg = GlideOptionsDialog(None, opts, "ztz_99a")
         self.assertAlmostEqual(dlg.spins["suspensionSag"].value(), 12.0, places=1)
-        self.assertAlmostEqual(dlg.spins["suspensionDamping"].value(), 52.0, places=1)
+        self.assertAlmostEqual(dlg.spins["suspensionDamping"].value(), 71.8, places=1)
         self.assertIn("5–9 cm", dlg.suspensionHint.text())
         self.assertIn("70–100%", dlg.suspensionHint.text())
         self.assertIn("5–9 cm", dlg.spins["suspensionSag"].toolTip())
@@ -350,19 +363,254 @@ class GlideTest(unittest.TestCase):
         dlg.vehicleType.setCurrentIndex(0)
         out = dlg.options()
         self.assertAlmostEqual(out["suspensionSag"], 12.0, places=1)
-        self.assertAlmostEqual(out["suspensionDamping"], 52.0, places=1)
+        self.assertAlmostEqual(out["suspensionDamping"], 71.8, places=1)
 
         nodes = [NS(name=f"bone_wheel_{s}_{i:02d}", wtm=[[1, 0, 0, x], [0, 1, 0, 0.45], [0, 0, 1, z]], children=[], parent=None)
                  for s, z in (("l", 1.4), ("r", -1.4)) for i, x in enumerate((2.5, 1.5, 0.5, -0.5, -1.5, -2.5), 1)]
         skeleton = NS(getNodes=lambda: nodes, getNodeByName=lambda n: None)
         lua = generateLua("wt_ztz_99a", "ZTZ-99A", "models/wt_glide/ztz_99a.mdl", skeleton, blk, options=out)
         self.assertIn("local WHEEL_LIFT = 8.0", lua)
-        self.assertIn("suspensionPos[2] = self:GetWheelOffset( s.wheel ) + WHEEL_LIFT", lua)
-        self.assertIn("self:SetSuspensionLength( 12.8 )", lua)
-        self.assertIn("self:SetSpringStrength( 7813 )", lua)
-        self.assertIn("self:SetSpringDamper( 48448 )", lua)
+        self.assertIn("suspension_pos[2] = Clamp(self:GetWheelOffset(s.wheel) + WHEEL_LIFT, -VISUAL_DROOP, VISUAL_BUMP)", lua)
+        self.assertIn("self:SetSuspensionLength(12.8)", lua)
+        self.assertIn("self:SetSpringStrength(7813)", lua)
+        self.assertIn("self:SetSpringDamper(66896)", lua)
         self.assertNotIn("OnSimulatePhysics", lua)
         self.assertNotIn("WHEEL_DROOP", lua)
+
+    def test_cog_suspension_balance_and_non_cvt_gearbox_and_shell(self):
+        import tempfile
+        from types import SimpleNamespace as NS
+        from util.glide import compileShellModel
+
+        # Off-center front-heavy 8x8 wheeled IFV (like CM34)
+        nodes = [
+            NS(name=f"bone_wheel_{s}_{i:02d}", wtm=[[1, 0, 0, x], [0, 1, 0, 0.55], [0, 0, 1, z]], children=[], parent=None)
+            for s, z in (("l", 1.1), ("r", -1.1)) for i, x in enumerate((2.25, 0.75, -0.75, -2.25), 1)
+        ]
+        skeleton = NS(getNodes=lambda: nodes, getNodeByName=lambda n: None)
+        cm34 = {
+            "VehiclePhys": {
+                "Mass": {"TakeOff": 25000.0, "CenterOfGravity": (0.6, 1.4, 0.0)},
+                "engine": {"horsePowers": 450.0, "minRPM": 600.0, "maxRPM": 2600.0, "rpmTau": 1.2},
+                "mechanics": {
+                    "tracked": False, "driveGearRadius": 0.55, "mainGearRatio": 1.0, "sideGearRatio": 1.0,
+                    "gearRatios": {"ratio": [-10.0, -4.5, 0.0, 11.0, 6.5, 4.0, 2.5, 1.5, 1.0]},
+                },
+                "suspension": {
+                    "suspensionOffsets": (-0.12, -0.12, 0.12),
+                    "dampeningCompressionRatio": 0.05,
+                    "dampeningRelaxationRatio": 0.15,
+                    "driven": {"bone_wheel_l_01": True, "bone_wheel_l_02": True, "bone_wheel_l_03": True, "bone_wheel_l_04": True,
+                               "bone_wheel_r_01": True, "bone_wheel_r_02": True, "bone_wheel_r_03": True, "bone_wheel_r_04": True},
+                },
+            },
+            "commonWeapons": {"Weapon": [{
+                "blk": "gamedata/weapons/groundmodels_weapons/30mm_mk44_bushmaster.blk",
+                "shotFreq": 3.33,
+                "recoilOffset": 0.09,
+                "speedYaw": 55.0,
+                "speedPitch": 20.0,
+                "weaponBlk": {
+                    "bulletsCartridge": 210,
+                    "reloadTime": 10.0,
+                    "bullet": {"caliber": 0.03, "speed": 1480.0, "mass": 0.19, "bulletType": "apds_autocannon"},
+                    "30mm_mk258": {"bullet": {"caliber": 0.03, "speed": 1430.0, "mass": 0.19, "bulletType": "apds_fs_long_tank"}},
+                },
+            }]},
+        }
+
+        # CoG height capped for anti-rollover stability; wheel load factors balance front-heavy CoG exactly
+        mc = tankMassCenter(cm34, skeleton)
+        self.assertAlmostEqual(mc[0], 24.0, places=1)
+        self.assertLessEqual(mc[2], 34.0)
+        wheels = [
+            (n.name, (n.wtm[0][3] * 40.0, n.wtm[2][3] * 40.0, n.wtm[1][3] * 40.0), 0, 4, n)
+            for n in nodes
+        ]
+        factors = wheelLoadFactors(wheels, mc)
+        self.assertAlmostEqual(sum(factors), len(wheels), places=2)
+        self.assertGreater(factors[0], factors[3]) # front springs stronger than rear springs
+
+        # Shell mesh resolution & compilation
+        self.assertEqual(resolveShellMesh({"bulletType": "apds_fs_long_tank"}), "tank_shell_apdsfs_long")
+        self.assertEqual(resolveShellMesh({"bulletType": "apds_fs_long_tank"}, 30.0), "ac_apdsfs")
+        self.assertEqual(resolveShellMesh({"modelName": "tank_bullet_heat"}), "tank_shell_heat")
+        stats = tankCannonStats(cm34, upgraded=True)
+        self.assertEqual(stats["mesh"], "ac_apdsfs")
+        self.assertTrue(stats["isAutocannon"])
+        self.assertTrue(stats["isKinetic"])
+        self.assertFalse(stats["isSmallBlast"])
+        self.assertEqual(stats["blastRadius"], 0)
+        self.assertEqual(stats["maxAmmo"], 210)
+        self.assertLess(stats["recoilForce"], 10.0) # 30mm autocannon has light recoil
+
+        # Explosive HE shell keeps non-zero blastRadius and isKinetic == False
+        heTank = {
+            "commonWeapons": {"Weapon": [{
+                "blk": "gamedata/weapons/groundmodels_weapons/125mm_2a46.blk",
+                "shotFreq": 0.14,
+                "weaponBlk": {"bullet": {"caliber": 0.125, "speed": 850.0, "mass": 23.0, "explosiveMass": 3.4, "bulletType": "he_frag_tank"}},
+            }]},
+        }
+        heStats = tankCannonStats(heTank, upgraded=False)
+        self.assertFalse(heStats["isKinetic"])
+        self.assertFalse(heStats["isSmallBlast"])
+        self.assertGreater(heStats["blastRadius"], 250)
+
+        class Mat:
+            def __init__(self, name): self._name = name
+            def getName(self): return self._name
+            def setName(self, name): self._name = name
+
+        shellMdl = Model("ac_apdsfs", materials=(Mat("shell_mat"),))
+        sObj = shellMdl.newObject("@root")
+        sObj.appendMaterial("shell_mat")
+        # 2.0m x 0.25m raw shell (8:1 dart) -> scaled to 30mm caliber = 0.03m x 0.24m -> ~1.2u x 9.6u in SMD
+        shellMdl.appendVerts([(0, 0, 0), (0, 0.25, 0), (2.0, 0, 0.25)], [(0, 0), (1, 0), (0, 1)], scale=False)
+        sObj.appendFace((0, 1, 2))
+        stats["shellModel"] = shellMdl
+        stats["matMap"] = {"shell_mat": "shell_shell_mat"}
+        with tempfile.TemporaryDirectory() as d:
+            qc = Path(d) / "cn_cm_34.qc"
+            qc.write_text('$modelname "wt_glide/cn_cm_34.mdl"\n$cdmaterials "models/wt_glide/cn_cm_34"\n')
+            targets = compileShellModel(qc, stats)
+            self.assertEqual([name for _, name in targets], ["cn_cm_34_shell"])
+            self.assertEqual(stats["projModel"], "models/wt_glide/cn_cm_34_shell.mdl")
+            smdText = (Path(d) / "cn_cm_34_shell.smd").read_text()
+            self.assertIn("shell_shell_mat", smdText)
+            # Verify SMD vertices are scaled once (real Source units: ~9.6u long, NOT 39.37x oversized)
+            coords = [tuple(map(float, line.split()[1:4])) for line in smdText.splitlines() if line.startswith("0 ") and len(line.split()) >= 9]
+            maxX = max(c[0] for c in coords) - min(c[0] for c in coords)
+            maxY = max(c[1] for c in coords) - min(c[1] for c in coords)
+            self.assertGreater(maxX, 5.0)
+            self.assertLess(maxX, 15.0)
+            self.assertLess(maxY, 3.0)
+
+        lua = generateLua("wt_cn_cm_34", "CM34", "models/wt_glide/cn_cm_34.mdl", skeleton, cm34, shell=stats)
+        # Non-CVT WT gearbox with multi-reverse, quadratic torque curve, & anti-hunting lower-gear RPM hysteresis
+        self.assertIn("[-2] =", lua)
+        self.assertIn("[-1] =", lua)
+        self.assertIn("[6] =", lua)
+        self.assertIn("function ENT:IsReversing()", lua)
+        self.assertIn("function ENT:AutoGearSwitch(throttle, self_tbl)", lua)
+        self.assertIn("lower_rpm <= lower_max_rpm", lua)
+        self.assertIn("self_tbl.wtShiftLockUntil = now + 0.35", lua)
+        self.assertIn("WT_TORQ_A * x * x + WT_TORQ_B * x + WT_TORQ_C", lua)
+        self.assertNotIn("maxTorque * self:GetMaxRPM() / math.max", lua)
+        # Suspension CoG load balancing & native WT shell model & kinetic non-explosive impact & recoil
+        self.assertIn("function ENT:UpdateWheelParameters()", lua)
+        self.assertIn("function ENT:UpdatePowerDistribution()", lua)
+        self.assertIn('Model = "models/wt_glide/cn_cm_34_shell.mdl"', lua)
+        self.assertIn("IsKinetic = true", lua)
+        self.assertIn("ENT.TurretBlastRadius = 0", lua)
+        self.assertIn('util.Effect("MetalSpark", spark, true, true)', lua)
+        self.assertIn('self:SetNW2Float("WTRecoilTime", CurTime())', lua)
+        self.assertIn('self:GetNW2Float("WTRecoilTime", -10)', lua)
+        self.assertIn("local POWERED_PITCH_SPEED = 20.0", lua)
+        # Rice GMod Lua Style Guidelines: no timer.Simple/timer.Create, no C-style logical ops
+        self.assertNotIn("timer.Simple", lua)
+        self.assertNotIn("timer.Create", lua)
+        self.assertNotIn("!=", lua)
+        self.assertNotIn("&&", lua)
+        self.assertNotIn("||", lua)
+
+    def test_muzzle_emitter_01_smoke_rack_turret_impact_materials_reload_guard_and_roof_mg_bones(self):
+        from types import SimpleNamespace as NS
+
+        def mkNode(name, pos):
+            return NS(name=name, parent=None, children=[], wtm=[[1, 0, 0, pos[0]], [0, 1, 0, pos[1]], [0, 0, 1, pos[2]], [0, 0, 0, 1]])
+
+        nodes = [
+            mkNode("bone_turret", (0.0, 2.0, 0.0)),
+            mkNode("bone_gun", (0.5, 2.2, 0.0)),
+            mkNode("bone_gun_barrel", (1.0, 2.2, 0.0)),
+            mkNode("emtr_gun_flame_01", (3.0, 2.2, 0.0)),
+            mkNode("bone_mg_aa_h", (-0.3, 2.8, 0.2)),
+            mkNode("bone_mg_aa_v", (-0.3, 2.9, 0.2)),
+            mkNode("bone_wheel_l_01", (2.0, 0.5, 1.0)),
+            mkNode("bone_wheel_r_01", (2.0, 0.5, -1.0)),
+            mkNode("bone_wheel_l_02", (-2.0, 0.5, 1.0)),
+            mkNode("bone_wheel_r_02", (-2.0, 0.5, -1.0)),
+        ]
+        byName = {n.name: n for n in nodes}
+        skeleton = NS(getNodeByName=lambda k: byName.get(k), getNodes=lambda: nodes)
+
+        blk = {
+            "VehiclePhys": {"Mass": {"TakeOff": 24000.0}, "mechanics": {"tracked": False, "gearRatios": {"ratio": [-3.0, 0.0, 4.0, 1.0]}}},
+            "commonWeapons": {"Weapon": [
+                {
+                    "blk": "gamedata/weapons/groundmodels_weapons/30mm_bushmaster.blk",
+                    "emitter": "bone_gun_barrel",
+                    "shotFreq": 3.33,
+                    "turret": {"head": "bone_turret", "gun": "bone_gun"},
+                    "weaponBlk": {
+                        "bulletsCartridge": 70,
+                        "reloadTime": 10.0,
+                        "bullet": {"caliber": 0.03, "speed": 1405.0, "mass": 0.25, "bulletType": "apds_fs_long_tank"},
+                    },
+                },
+                {
+                    "triggerGroup": "machinegun",
+                    "blk": "gamedata/weapons/groundmodels_weapons/7_62mm_m240.blk",
+                    "emitter": "bone_mg_aa_v",
+                    "turret": {"head": "bone_mg_aa_h", "gun": "bone_mg_aa_v"},
+                },
+            ]},
+        }
+
+        # 1. Roof MG unnumbered bones & turret_01 preserved in GLIDE_KEEP_BONES & tankKeepBones
+        self.assertIn("bone_mg_aa_h", GLIDE_KEEP_BONES)
+        self.assertIn("bone_mg_aa_v", GLIDE_KEEP_BONES)
+        self.assertIn("bone_turret_01", GLIDE_KEEP_BONES)
+        self.assertIn("emtr_gun_flame_01", GLIDE_KEEP_BONES)
+        kept = tankKeepBones(blk)
+        self.assertIn("bone_mg_aa_h", kept)
+        self.assertIn("bone_mg_aa_v", kept)
+
+        smoke = {
+            "rackModel": "models/wt_glide/test_smoke_rack.mdl",
+            "projModel": "models/wt_glide/test_smoke.mdl",
+            "emitters": [{"pos": (20.0, 16.0, 8.0), "dir": (0.8, 0.2, 0.5), "turret": True}],
+            "bodygroups": [(0, 1)],
+            "salvo": 1,
+            "salvoDelay": 0.1,
+            "reloadTime": 10.0,
+            "speed": 640.0,
+            "activateTime": 0.75,
+            "burstTime": 0.75,
+            "burstDistance": 480.0,
+            "airburst": True,
+            "smokeTime": 20.0,
+            "smokeRadius": 300.0,
+        }
+        sounds = {"reload": ("wt_glide/test/reload.wav", 6.0)}
+        lua = generateLua("wt_test_ifv", "Test IFV", "models/wt_glide/test.mdl", skeleton, blk, sounds=sounds, smoke=smoke)
+
+        # 2. Muzzle resolved to emtr_gun_flame_01 (X=3.0m -> 120u, offset from gun X=0.5m -> 100.0u), NOT bone_gun_barrel (X=1.0m -> 20.0u)
+        self.assertIn("Vector(100.0", lua)
+        self.assertNotIn("Vector(20.0, 0.0, 0.0)", lua)
+
+        # 3. Smoke rack rotates bone_turret explicitly in ENT:Draw without broken EF_BONEMERGE
+        self.assertNotIn("EF_BONEMERGE", lua)
+        self.assertIn('self.wtSmokeRackTurretBone = self.wtSmokeRack:LookupBone("bone_turret")', lua)
+        self.assertIn("self.wtSmokeRack:ManipulateBoneAngles(self.wtSmokeRackTurretBone", lua)
+
+        # 4. Surface-specific kinetic impact sounds (not always metal)
+        self.assertIn("physics/surfaces/sand_impact_bullet", lua)
+        self.assertIn("physics/concrete/concrete_impact_bullet", lua)
+        self.assertIn("physics/wood/wood_solid_impact_bullet", lua)
+        self.assertIn("physics/glass/glass_impact_bullet", lua)
+        self.assertIn("physics/flesh/flesh_impact_bullet", lua)
+        self.assertIn("ambient/water/water_splash", lua)
+
+        # 5. Autocannon reload sound guarded so it only plays on belt reload, not every shot
+        self.assertIn("if weapon.MaxAmmo == 0 or (weapon.ammo or 0) <= 1 then", lua)
+        self.assertIn("self.wtReloadSoundAt = CurTime() + 6.00", lua)
+
+        # 6. Roof MG bones animated independently
+        self.assertIn('self.mgYawBone = self:LookupBone("bone_mg_aa_h")', lua)
+        self.assertIn('self.mgPitchBone = self:LookupBone("bone_mg_aa_v")', lua)
+        self.assertIn("if IsValid(mg) and (self.mgYawBone or self.mgPitchBone) and self.currentTurretAng then", lua)
 
 
 class WTSoundTest(unittest.TestCase):
@@ -578,17 +826,17 @@ class AircraftTest(unittest.TestCase):
         self.assertIn('"maxHeight":10', lua)
         self.assertNotIn('mesh.Begin( result, MATERIAL_TRIANGLES', lua)
         self.assertNotIn('volumeMesh:Draw()', lua)
-        self.assertIn('include( "wt_jet_exhaust/volume.lua" )', lua)
-        self.assertIn('AddCSLuaFile( "wt_jet_exhaust/exhaust.lua" )', lua)
-        self.assertIn('drawWTVolume( origin, angles, flame )', lua)
+        self.assertIn('include("wt_jet_exhaust/volume.lua")', lua)
+        self.assertIn('AddCSLuaFile("wt_jet_exhaust/exhaust.lua")', lua)
+        self.assertIn('draw_wt_volume(origin, angles, flame)', lua)
         self.assertNotIn('PLUME_V0', lua)
         self.assertIn('FireDelay = 0.03333', lua)
         self.assertIn('SingleShotSound = "wt_test.Gun0"', lua)
         self.assertNotIn('SingleShotSound = ""', lua)
         self.assertEqual(lua.count('SingleShotSound = '), 1)
         self.assertIn('wt/wt_test/gun0_1.wav', lua)
-        self.assertIn('self:CreateLoopingSound( "wt_idle"', lua)
-        self.assertIn('90 ):PlayEx( 0, 100 )', lua)
+        self.assertIn('self:CreateLoopingSound("wt_idle"', lua)
+        self.assertIn('90):PlayEx(0, 100)', lua)
         self.assertIn('wt/wt_test/gear_loop.wav', lua)
         self.assertIn('elseif self.wtGearMoving then', lua) # no lock sound on initial spawn
         self.assertIn('ent.wtGearMotor:Stop()', lua)
@@ -662,7 +910,7 @@ class AircraftTest(unittest.TestCase):
         self.assertIn('wt/wt_test/heli_2.wav', lua)
         self.assertIn('self:GetIsEngineDying()', lua)
         self.assertNotIn('"wt_idle"', lua)
-        self.assertNotIn('BaseClass.OnUpdateSounds( self )', lua)
+        self.assertNotIn('BaseClass.OnUpdateSounds(self)', lua)
         fallback = generateAircraftLua("wt_test", "test", "test.mdl", skeleton, blk)
         self.assertNotIn('ENT.RotorBeatInterval = 0', fallback)
         self.assertNotIn('function ENT:OnUpdateSounds()', fallback)
@@ -735,10 +983,10 @@ class AircraftTest(unittest.TestCase):
             self.assertNotIn('volumeMesh', lua)
             if texture:
                 self.assertIn('exhaust.Heat(', lua)
-                self.assertIn('AddCSLuaFile( "wt_jet_exhaust/volume.lua" )', lua)
-                self.assertIn('drawWTVolume( origin, angles, flame )', lua)
+                self.assertIn('AddCSLuaFile("wt_jet_exhaust/volume.lua")', lua)
+                self.assertIn('draw_wt_volume(origin, angles, flame)', lua)
             else:
-                self.assertNotIn('include( "wt_jet_exhaust/', lua)
+                self.assertNotIn('include("wt_jet_exhaust/', lua)
 
     def test_flaperons_keep_nested_bones_but_drive_only_parent_hinges(self):
         import numpy as np
@@ -884,6 +1132,7 @@ class TankSmokeTest(unittest.TestCase):
                 "mesh": "grenade_cn_76mm",
                 "reloadTime": 8.0,
                 "rocket": {"bulletType": "smoke_grenade_tank", "startSpeed": 16.0, "endSpeed": 16.0,
+                           "maxDistance": 12.0, "explosionEffect": "smoke_shell_explosion",
                            "smokeActivateTime": 2.0, "smokeTime": 20.0, "smokeShellRad": 9.0},
             },
         }
@@ -913,6 +1162,9 @@ class TankSmokeTest(unittest.TestCase):
         self.assertAlmostEqual(smoke["emitters"][0]["pos"][2], 12.0)
         self.assertAlmostEqual(smoke["speed"], 640.0)
         self.assertAlmostEqual(smoke["smokeRadius"], 360.0)
+        self.assertTrue(smoke["airburst"])
+        self.assertAlmostEqual(smoke["burstTime"], 0.75, places=2)
+        self.assertAlmostEqual(smoke["burstDistance"], 480.0, places=1)
 
     def test_compile_smoke_models_and_generate_lua(self):
         import tempfile
@@ -985,18 +1237,238 @@ class TankSmokeTest(unittest.TestCase):
 
         lua = generateLua("wt_ztz_99a", "ZTZ-99A", "models/wt_glide/ztz_99a.mdl", Skeleton(), None, smoke=smoke)
         self.assertIn('name = "Smoke Grenades"', lua)
-        self.assertIn("self.wtSmokeRack = ClientsideModel( SMOKE.rackModel", lua)
-        self.assertIn("EF_BONEMERGE", lua)
+        self.assertIn("self.wtSmokeRack = ClientsideModel(SMOKE.rackModel", lua)
+        self.assertNotIn("EF_BONEMERGE", lua)
+        self.assertIn('self.wtSmokeRackTurretBone = self.wtSmokeRack:LookupBone("bone_turret")', lua)
+        self.assertIn("self.wtSmokeRack:ManipulateBoneAngles(self.wtSmokeRackTurretBone", lua)
         self.assertIn("FireSmoke", lua)
-        self.assertIn('net.Receive( "WTGlide.SmokeBurst"', lua)
-        self.assertIn('self:SetNW2Int( "WTSmokeFired", 0 )', lua)
+        self.assertIn("DetonateSmokeGrenade", lua)
+        self.assertIn("SpawnAirburstBloom", lua)
+        self.assertIn('net.Receive("WTGlide.SmokeBurst"', lua)
+        self.assertIn('self:SetNW2Int("WTSmokeFired", 0)', lua)
         self.assertIn("self.wtSmokeRack:Remove()", lua)
         self.assertIn('weapon.CrosshairImage = ""', lua)
-        self.assertIn("function ENT:WeaponThink( selfTbl )", lua)
-        self.assertIn("if not fullUpdate and IsValid( self.wtSmokeRack ) then", lua)
-        self.assertIn("smokeBurstId = smokeBurstId + 1", lua)
+        self.assertIn("function ENT:WeaponThink(self_tbl)", lua)
+        self.assertIn("if not full_update and IsValid(self.wtSmokeRack) then", lua)
+        self.assertIn('hook.Add("Think", "WTGlide.SmokeCurtainThink"', lua)
+        self.assertNotIn("timer.Create", lua)
+        self.assertNotIn("timer.Simple", lua)
 
         plainLua = generateLua("wt_plain", "Plain", "models/wt_glide/plain.mdl", Skeleton(), None)
         self.assertNotIn("function ENT:OnActivateWeapon", plainLua)
         self.assertNotIn("function ENT:WeaponThink", plainLua)
         self.assertIn("phys:SetInertia(", plainLua)
+        # SwitchGear must early-return before Clamp(index, self.minGear, self.maxGear)
+        # because Glide's UpdateGearList() calls SwitchGear(0, 0) before self.minGear/maxGear exist.
+        sw_start = plainLua.index("function ENT:SwitchGear(index, cooldown)")
+        sw_body = plainLua[sw_start:sw_start + 450]
+        self.assertLess(sw_body.index("if prev == index then return end"), sw_body.index("Clamp(index, self.minGear, self.maxGear)"))
+        self.assertIn("if self.minGear and self.maxGear then", sw_body)
+        self.assertNotIn('NetworkVar("Float", "WTRecoilTime")', plainLua)
+        self.assertIn('SetNW2Float("WTRecoilTime"', plainLua)
+
+    def test_multi_shell_reload_switch_projectile_trail_and_roof_mg_orbit(self):
+        from types import SimpleNamespace
+        from util.glide import tankAmmoTypes, generateLua, resolveBulletIcon
+
+        def node(name, x, y, z):
+            wtm = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [x, y, z, 1]]
+            return SimpleNamespace(name=name, wtm=wtm, parent=None, children=[])
+
+        class Skeleton:
+            def __init__(self):
+                self._nodes = [
+                    node("bone_turret", -0.6, 2.3, 0.0),
+                    node("bone_gun", -0.2, 2.6, 0.0),
+                    node("bone_gun_barrel", 1.1, 2.6, 0.0),
+                    node("emtr_gun_flame_01", 2.8, 2.6, 0.0),
+                    node("bone_mg_aa_h", 0.09, 3.22, -0.13),
+                    node("bone_mg_aa_v", -0.33, 3.40, -0.13),
+                    node("emtr_mg_flame_01", 0.38, 3.45, -0.13),
+                    node("bone_wheel_l_01", 1.5, 0.5, 1.0),
+                    node("bone_wheel_r_01", 1.5, 0.5, -1.0),
+                    node("bone_wheel_l_02", -1.5, 0.5, 1.0),
+                    node("bone_wheel_r_02", -1.5, 0.5, -1.0),
+                ]
+            def getNodes(self): return self._nodes
+            def getNodeByName(self, n): return next((x for x in self._nodes if x.name == n), None)
+
+        blk = {
+            "commonWeapons": {
+                "Weapon": [
+                    {
+                        "trigger": "gunner0",
+                        "emitter": "emtr_gun_flame_01",
+                        "weaponBlk": {
+                            "shotFreq": 3.334,
+                            "bulletsCartridge": 70,
+                            "reloadTime": 10.0,
+                            "bullet": {"bulletName": "30mm_mk320", "bulletType": "apds_autocannon", "caliber": 0.03, "speed": 1480.0},
+                            "30mm_173_APDS_FS": {"bullet": {"bulletName": "30mm_mk258", "bulletType": "apds_fs_long_tank", "caliber": 0.03, "speed": 1430.0}},
+                            "30mm_173_HEI": {"bullet": {"bulletName": "30mm_mk_266", "bulletType": "he_i_t", "caliber": 0.03, "speed": 1080.0, "explosiveMass": 0.032}},
+                        },
+                    },
+                    {
+                        "trigger": "gunner2",
+                        "triggerGroup": "machinegun",
+                        "emitter": "emtr_mg_flame_01",
+                        "turret": {"head": "bone_mg_aa_h", "gun": "bone_mg_aa_v"},
+                        "weaponBlk": {"shotFreq": 10.0, "bullets": 200},
+                    },
+                ]
+            },
+            "modifications": {"30mm_173_APDS_FS": {}, "30mm_173_HEI": {}},
+        }
+
+        shells = tankAmmoTypes(blk, upgraded=True)
+        self.assertEqual([s["name"] for s in shells], ["MK258 (APDS-FS)", "MK266 (HEI-T)"])
+        self.assertTrue(shells[0]["isKinetic"])
+        self.assertFalse(shells[1]["isKinetic"])
+        self.assertEqual(resolveBulletIcon({"bulletType": "apds_fs_long_tank"}), "apdsfs_tank")
+        self.assertEqual(resolveBulletIcon({"bulletType": "he_i_t"}), "he_frag_tank")
+
+        lua = generateLua(
+            "wt_cm_34", "CM34", "models/wt_glide/cm_34.mdl", Skeleton(), blk,
+            sounds={"reload": ("reload", 6.0)},
+        )
+        # Multi-shell table, native Glide icons (no WT HUD icons), and reload-on-switch
+        self.assertIn("local WT_SHELLS = {", lua)
+        self.assertIn('Name = "MK258 (APDS-FS)"', lua)
+        self.assertIn('Name = "MK266 (HEI-T)"', lua)
+        self.assertIn('icon = "glide/icons/rocket.png"', lua)
+        self.assertNotIn("wt_icons/", lua)
+        self.assertIn("function ENT:SelectWeaponIndex(index)", lua)
+        self.assertIn("local WT_SHELL_SWAP_GRACE = 0.85", lua)
+        self.assertIn("function ENT:CommitCannonShellSwap(slot_index, weapon)", lua)
+        self.assertIn("self.wtPendingCannonSlot = active_idx", lua)
+        self.assertIn('self:GetInputBool(1, "attack")', lua)
+        # Cannon smoke trail patches glide_projectile prototype Think and prevents tick-0 / backward clipping
+        self.assertIn("ENT.WTGlideTank = true", lua)
+        self.assertIn('scripted_ents.GetStored("glide_projectile")', lua)
+        self.assertIn("WTGlide.ProjectileTrail", lua)
+        self.assertIn('SetNW2Vector("WTMuzzlePos", projectile_pos)', lua)
+        self.assertIn("eff:SetOrigin(projectile_pos + dir * (16 + shell.MuzzleScale * 14))", lua)
+        # Roof MG exact kinematic orbit (yaw offset + pitch offset rotated by mg yaw)
+        self.assertIn("self.mgYawOffset =", lua)
+        self.assertIn("self.mgPitchOffset =", lua)
+        self.assertIn("mg_yaw_ang[2] = mg:GetLastBodyAngle()[2]", lua)
+        self.assertIn("mg_pitch_pos:Rotate(mg_yaw_ang)", lua)
+
+    def test_vtf_helper_and_game_dir_helpers(self):
+        import tempfile
+        from unittest.mock import patch
+        from util.vtf import buildVtfCmdArgs, detectVtfCmd
+        from util.enums import TEXTURE_GENERIC, TEXTURE_MASKED, TEXTURE_NORMAL, VTF_FORMAT_BC7, VTF_FORMAT_DXT5
+        from util.misc import isWarThunderDir, defaultMountSubdir, findWarThunderRootFromPath
+
+        # Explicit configured path is preserved for downstream validation
+        self.assertEqual(detectVtfCmd("C:/custom/bad_dir"), "C:/custom/bad_dir")
+
+        # ficool2 VTFLib++ flags vs legacy flags
+        with patch("util.vtf.isFicoolVtfCmd", return_value=True):
+            args_bc7 = buildVtfCmdArgs("VTFCmd.exe", "a.dds", "out", VTF_FORMAT_BC7, TEXTURE_GENERIC)
+            self.assertIn("-version", args_bc7)
+            self.assertIn("7.5", args_bc7)
+            self.assertIn("BC7", args_bc7)
+            self.assertIn("-srgb", args_bc7)
+            self.assertIn("-mfilter", args_bc7)
+            args_norm = buildVtfCmdArgs("VTFCmd.exe", "n.dds", "out", VTF_FORMAT_DXT5, TEXTURE_NORMAL)
+            self.assertIn("-normal", args_norm)
+            self.assertIn("NORMAL", args_norm)
+            self.assertNotIn("-srgb", args_norm)
+            args_mask = buildVtfCmdArgs("VTFCmd.exe", "m.dds", "out", VTF_FORMAT_DXT5, TEXTURE_MASKED)
+            self.assertIn("-dilate", args_mask)
+            args_ui = buildVtfCmdArgs("VTFCmd.exe", "i.png", "out", uiIcon=True)
+            self.assertIn("BGRA8888", args_ui)
+            self.assertIn("-nomipmaps", args_ui)
+            self.assertIn("CLAMPS", args_ui)
+
+        with patch("util.vtf.isFicoolVtfCmd", return_value=False):
+            args_legacy = buildVtfCmdArgs("VTFcmd.exe", "a.dds", "out", VTF_FORMAT_BC7, TEXTURE_GENERIC)
+            self.assertNotIn("BC7", args_legacy)
+            self.assertIn("DXT5", args_legacy)
+            self.assertNotIn("-srgb", args_legacy)
+
+        with tempfile.TemporaryDirectory() as d:
+            wtRoot = Path(d) / "War Thunder"
+            tanksDir = wtRoot / "content" / "base" / "res" / "tanks"
+            tanksDir.mkdir(parents=True)
+            (wtRoot / "aces.vromfs.bin").write_bytes(b"VRFs")
+            self.assertTrue(isWarThunderDir(str(wtRoot)))
+            self.assertEqual(defaultMountSubdir(str(wtRoot)), str(wtRoot / "content" / "base" / "res"))
+            self.assertEqual(findWarThunderRootFromPath(str(tanksDir)), str(wtRoot))
+
+    def test_generated_lua_strict_gmod_style_all_generators(self):
+        import re
+        from types import SimpleNamespace
+        from util.glide import generateLua, generateAircraftLua
+
+        def make_node(name, pos):
+            return SimpleNamespace(
+                name=name,
+                wtm=[[1, 0, 0, pos[0]], [0, 1, 0, pos[2]], [0, 0, 1, pos[1]], [0, 0, 0, 1]],
+                tm=[[1, 0, 0, pos[0]], [0, 1, 0, pos[2]], [0, 0, 1, pos[1]], [0, 0, 0, 1]],
+                parent=None,
+                children=[],
+            )
+
+        tank_nodes = [
+            make_node("bone_turret", (0, 0, 2)),
+            make_node("bone_gun", (0.5, 0, 2.1)),
+            make_node("bone_gun_barrel", (1.2, 0, 2.1)),
+            make_node("emtr_gun_flame", (3.0, 0, 2.1)),
+            make_node("bone_wheel_l_01", (2, -1.5, 0.4)),
+            make_node("bone_wheel_l_02", (-2, -1.5, 0.4)),
+            make_node("bone_wheel_r_01", (2, 1.5, 0.4)),
+            make_node("bone_wheel_r_02", (-2, 1.5, 0.4)),
+        ]
+        tank_skel = SimpleNamespace(
+            getNodes=lambda: tank_nodes,
+            getNodeByName=lambda n: next((x for x in tank_nodes if x.name == n), None),
+        )
+        tank_blk = {
+            "commonWeapons": {
+                "Weapon": {
+                    "trigger": "gunner0",
+                    "emitter": "emtr_gun_flame",
+                    "weaponBlk": {
+                        "shotFreq": 0.15,
+                        "bullet": {"caliber": 0.125, "speed": 1700, "mass": 5.0, "bulletType": "apds_fs_long_tank"},
+                        "125mm_he": {"bullet": {"caliber": 0.125, "speed": 850, "mass": 23.0, "explosiveMass": 3.4, "bulletType": "he_frag_fs_tank"}},
+                    },
+                }
+            }
+        }
+        tank_lua = generateLua("wt_test_tank", "Test Tank", "models/wt_glide/test_tank.mdl", tank_skel, tank_blk)
+
+        air_nodes = [make_node("pilot1", (2, 0, 0)), make_node("jet_flame1", (-4, 0, 0))]
+        air_skel = SimpleNamespace(
+            getNodes=lambda: air_nodes,
+            getNodeByName=lambda n: next((x for x in air_nodes if x.name == n), None),
+        )
+        plane_lua = generateAircraftLua("wt_test_jet", "Test Jet", "models/wt_glide/test_jet.mdl", air_skel, {"fm": {"Length": 15.0}})
+        heli_lua = generateAircraftLua("wt_test_heli", "Test Heli", "models/wt_glide/test_heli.mdl", air_skel, {"fm": {"Length": 15.0}, "helicopter": {}})
+
+        for label, code in (("tank", tank_lua), ("plane", plane_lua), ("heli", heli_lua)):
+            lines = code.splitlines()
+            blank_run = 0
+            for idx, line in enumerate(lines, 1):
+                self.assertNotIn("\t", line, f"{label} L{idx} tab")
+                self.assertEqual(line, line.rstrip(), f"{label} L{idx} trailing space")
+                if line.strip() == "":
+                    blank_run += 1
+                    self.assertLessEqual(blank_run, 2, f"{label} L{idx} >2 consecutive blanks")
+                    continue
+                blank_run = 0
+                stripped = re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
+                stripped = re.sub(r'\[=*\[.*?\]=*\]', '""', stripped)
+                code_part = stripped.split("--", 1)[0]
+                self.assertIsNone(re.search(r"!=|&&|\|\|", code_part), f"{label} L{idx} C-op: {line}")
+                self.assertIsNone(re.search(r"\btimer\.(Simple|Create)\b", code_part), f"{label} L{idx} timer: {line}")
+                self.assertIsNone(re.search(r"\(\s+|\s+\)|\[\s+|\s+\]|\{\s+|\s+\}", code_part.strip()), f"{label} L{idx} inner bracket space: {line}")
+                if re.match(r"^\s*return\b", code_part) and idx > 1:
+                    prev = lines[idx - 2].strip()
+                    if prev:
+                        self.assertRegex(prev, r"\b(then|do|else)\s*$|^function\b|^local function\b|^--", f"{label} L{idx} missing blank line before return")
+
+

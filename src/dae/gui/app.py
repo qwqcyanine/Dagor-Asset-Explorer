@@ -7,7 +7,7 @@ sys.path.append(path.dirname(path.dirname(path.abspath(__file__))))
 import util.log as log
 import gc
 from PyQt5.uic import loadUi
-from PyQt5.QtCore import pyqtSignal, QDir, QFileInfo, QDirIterator, QRunnable, QThreadPool, QObject
+from PyQt5.QtCore import pyqtSignal, QDir, QFileInfo, QDirIterator, QRunnable, QThreadPool, QObject, QTimer
 from PyQt5.QtCore import Qt, QSize, QTranslator, QLibraryInfo
 from PyQt5.QtWidgets import QMainWindow, QGridLayout, QAction, QFileDialog, QApplication, QToolBar, QStyle, QLabel
 from PyQt5.QtGui import QIcon, QStandardItem
@@ -15,7 +15,8 @@ from gui.customtreeview import CustomTreeView, AssetItem, FolderItem, SimpleItem
 from gui.progressDialog import ProgressDialog, BusyProgressDialog, MessageBox
 from gui.mapDialog import MapTab
 from gui.infantryDialog import InfantryTab
-from util.misc import openFile, getResPath, getUIPath
+from util.misc import openFile, getResPath, getUIPath, detectWarThunderDir, defaultMountSubdir, findWarThunderRootFromPath
+from util.vtf import detectVtfCmd, BUNDLED_VTFCMD
 from util.assetmanager import AssetManager
 from util.settings import SETTINGS
 from util.i18n import tr, translateUi, LANGUAGE, LANG_ZH_CN
@@ -147,6 +148,9 @@ class MainWindow(QMainWindow):
 		self.actionCollapse.setIcon(style.standardIcon(QStyle.SP_ArrowUp))
 		self.actionSettings.setIcon(style.standardIcon(QStyle.SP_FileDialogDetailedView))
 
+		self.actionMountWT = QAction(style.standardIcon(QStyle.SP_DriveHDIcon), tr("Mount War Thunder"), self)
+		self.actionMountWT.triggered.connect(self.mountWarThunder)
+
 		toolBar = QToolBar(tr("Toolbar"), self)
 		toolBar.setObjectName("mainToolBar")
 		toolBar.setMovable(False)
@@ -154,6 +158,7 @@ class MainWindow(QMainWindow):
 		toolBar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
 		toolBar.addAction(self.actionOpenFolder)
 		toolBar.addAction(self.actionOpenFiles)
+		toolBar.addAction(self.actionMountWT)
 		toolBar.addSeparator()
 		toolBar.addAction(self.actionExpand)
 		toolBar.addAction(self.actionCollapse)
@@ -204,7 +209,71 @@ class MainWindow(QMainWindow):
 		if dialog is None:
 			return
 		
-		self.mountAssets(dialog.selectedFiles())
+		selected = dialog.selectedFiles()
+		self._rememberMountedPaths(selected)
+		self.mountAssets(selected)
+
+	def _rememberMountedPaths(self, paths:list[str]):
+		dirs = [path.normpath(p) for p in paths if path.isdir(p)]
+		if not dirs:
+			return
+		SETTINGS.setValue(SETTINGS_LAST_MOUNT_PATHS, ";".join(dirs))
+		for d in dirs:
+			wtRoot = findWarThunderRootFromPath(d)
+			if wtRoot:
+				SETTINGS.setValue(SETTINGS_GAME_DIR, wtRoot)
+				break
+
+	def resolveStartupMountPaths(self) -> list[str]:
+		"""Resolve cold-start paths: saved last folders -> configured GAME_DIR -> auto-detected War Thunder."""
+		lastRaw = (SETTINGS.getValue(SETTINGS_LAST_MOUNT_PATHS) or "").strip()
+		if lastRaw:
+			existing = [p for p in lastRaw.split(";") if p and path.isdir(p)]
+			if existing:
+				return existing
+
+		gameDir = (SETTINGS.getValue(SETTINGS_GAME_DIR) or "").strip()
+		if not gameDir or not path.isdir(gameDir):
+			gameDir = detectWarThunderDir()
+			if gameDir:
+				SETTINGS.setValue(SETTINGS_GAME_DIR, gameDir)
+
+		if gameDir:
+			mountDir = defaultMountSubdir(gameDir)
+			if mountDir and path.isdir(mountDir):
+				return [mountDir]
+		return []
+
+	def autoMountOnStartup(self):
+		"""Cold-start helper: auto-detect VTFCmd++ & War Thunder and mount game assets if enabled."""
+		if not (SETTINGS.getValue(SETTINGS_VTFCMD_PATH) or "").strip():
+			detectedVtf = detectVtfCmd("")
+			if detectedVtf and detectedVtf != BUNDLED_VTFCMD and path.isfile(detectedVtf):
+				SETTINGS.setValue(SETTINGS_VTFCMD_PATH, detectedVtf)
+				log.log(f"Auto-detected VTFCmd: {detectedVtf}")
+
+		if not SETTINGS.getValue(SETTINGS_AUTO_MOUNT_GAME):
+			return
+
+		paths = self.resolveStartupMountPaths()
+		if paths:
+			log.log(f"Cold-start auto-mounting: {paths}")
+			self.mountAssets(paths)
+
+	def mountWarThunder(self):
+		"""Quick toolbar action: auto-detect/use configured War Thunder directory and mount it."""
+		gameDir = (SETTINGS.getValue(SETTINGS_GAME_DIR) or "").strip()
+		if not gameDir or not path.isdir(gameDir):
+			gameDir = detectWarThunderDir()
+			if gameDir:
+				SETTINGS.setValue(SETTINGS_GAME_DIR, gameDir)
+		if not gameDir:
+			MessageBox(tr("No War Thunder installation found automatically.")).exec_()
+			return
+		mountDir = defaultMountSubdir(gameDir)
+		if mountDir and path.isdir(mountDir):
+			self._rememberMountedPaths([mountDir])
+			self.mountAssets([mountDir])
 	
 	
 	def openAssets(self):
@@ -575,6 +644,7 @@ class App(QApplication):
 
 		self.window = window
 		self.progressDialog:ProgressDialog = None
+		QTimer.singleShot(0, self.window.autoMountOnStartup)
 	
 	def handleDialogRequest(self, dialogType:int):
 		if dialogType == DIALOG_NONE:

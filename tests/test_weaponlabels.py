@@ -78,7 +78,7 @@ class WeaponLabelsTest(unittest.TestCase):
         labels = self.labels() | {'weapons/cn_pl12a': 'PL-12A 空对空导弹'}
         original = deepcopy((guns, mounts))
         blocks = aircraftWeaponBlocks(mounts, guns=guns, labels=labels)
-        info = json.loads(re.search(r'ENT\.WeaponInfo = util\.JSONToTable\( \[==\[(.*?)\]==\] \)', blocks['weaponInfo'])[1])
+        info = json.loads(re.search(r'ENT\.WeaponInfo = util\.JSONToTable\(\[==\[(.*?)\]==\]\)', blocks['weaponInfo'])[1])
         self.assertEqual([w['name'] for w in info],
                          ['23 毫米机炮', '23 毫米机炮', 'PL-8B 空对空导弹', 'PL-12A 空对空导弹', '250 kg bomb; HE'])
         self.assertEqual((guns, mounts), original)
@@ -93,7 +93,7 @@ class WeaponLabelsTest(unittest.TestCase):
         guns = [{'blk': 'unknown.blk'}, {'blk': 'quoted.blk'}]
         label = '炮 "A" \\ test\n]==]'
         blocks = aircraftWeaponBlocks([], guns=guns, labels={'weapons/quoted': label})
-        info = json.loads(re.search(r'ENT\.WeaponInfo = util\.JSONToTable\( \[==\[(.*?)\]==\] \)', blocks['weaponInfo'])[1])
+        info = json.loads(re.search(r'ENT\.WeaponInfo = util\.JSONToTable\(\[==\[(.*?)\]==\]\)', blocks['weaponInfo'])[1])
         self.assertEqual([w['name'] for w in info], ['unknown', label])
 
     def test_write_addon_connects_native_labels_to_client_metadata(self):

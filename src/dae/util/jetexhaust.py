@@ -97,29 +97,34 @@ def exportExhaust(gameRoot, addonDir, className, volume, converter):
 def rendererLua(className, texturePath, volume):
     """Client block; all aircraft-specific values originate in its native configuration."""
     if not texturePath:
-        return '''    function ENT:DrawTranslucent( flags )
-        self:Draw( flags )
+        return '''    function ENT:DrawTranslucent(flags)
+        self:Draw(flags)
     end
 '''
     config = json.dumps(volume, separators=(',', ':'))
-    return f'''    local config = util.JSONToTable( [=[{config}]=] )
-    local drawWTVolume = include( "wt_jet_exhaust/volume.lua" )( "{className}", config, "{texturePath}" )
-    local exhaust = include( "wt_jet_exhaust/exhaust.lua" )( "{className}", config.NozzleFlames, "{texturePath}" )
+    return f'''    local config = util.JSONToTable([=[{config}]=])
+    local draw_wt_volume = include("wt_jet_exhaust/volume.lua")("{className}", config, "{texturePath}")
+    local exhaust = include("wt_jet_exhaust/exhaust.lua")("{className}", config.NozzleFlames, "{texturePath}")
 
-    function ENT:DrawTranslucent( flags )
-        self:Draw( flags )
+    function ENT:DrawTranslucent(flags)
+        self:Draw(flags)
+
         local glow = self.wtGlow or 0
         if glow <= 0 or #FLAMES == 0 then return end
+
         local angles = self:GetAngles()
         local flame = self.wtFlameScale or 0
-        for _, f in ipairs( FLAMES ) do
-            local origin = self:LocalToWorld( f.pos )
-            exhaust.Nozzle( origin, angles, f.radius, glow )
-            drawWTVolume( origin, angles, flame )
+
+        for _, f in ipairs(FLAMES) do
+            local origin = self:LocalToWorld(f.pos)
+            exhaust.Nozzle(origin, angles, f.radius, glow)
+            draw_wt_volume(origin, angles, flame)
         end
+
         render.UpdateScreenEffectTexture()
-        for _, f in ipairs( FLAMES ) do
-            exhaust.Heat( self:LocalToWorld( f.pos ), angles, f.radius, glow, flame )
+
+        for _, f in ipairs(FLAMES) do
+            exhaust.Heat(self:LocalToWorld(f.pos), angles, f.radius, glow, flame)
         end
     end
 '''

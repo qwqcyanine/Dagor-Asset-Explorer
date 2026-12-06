@@ -10,7 +10,17 @@ from io import BytesIO
 import zipfile
 from PIL import Image
 from parse.material import MaterialData, TexturePathDict
-from util.wtskins import SkinArchive, _loadBuiltinTarget, builtinSkins, importSkins, replacements
+from util.wtskins import (
+    SkinArchive,
+    _loadBuiltinTarget,
+    builtinSkins,
+    downloadableSkinsCachePath,
+    hasLocalDownloadableSkins,
+    importSkins,
+    refreshDownloadableSkinsIndex,
+    replacements,
+    skinDirectives,
+)
 
 
 class SkinTests(unittest.TestCase):
@@ -154,7 +164,7 @@ class SkinTests(unittest.TestCase):
         from util.enums import SETTINGS_VTF_FORMAT
         app = QApplication.instance() or QApplication([])
         dialog = GlideOptionsDialog(None, {'aircraft': True})
-        self.assertEqual([dialog.vtfFormat.itemData(i) for i in range(dialog.vtfFormat.count())], ['DXT5', 'RGBA8888'])
+        self.assertEqual([dialog.vtfFormat.itemData(i) for i in range(dialog.vtfFormat.count())], ['DXT5', 'RGBA8888', 'BC7'])
         dialog.vtfFormat.setCurrentIndex(1)
         dialog.skins.files.addItem('example.zip')
         for i in range(3):
@@ -169,7 +179,7 @@ class SkinTests(unittest.TestCase):
         with patch.object(sd_mod.SETTINGS, 'getValue', side_effect=lambda k: 'DXT5' if k == SETTINGS_VTF_FORMAT else sd_mod.SETTINGS.getSettings()[k]), \
              patch.object(sd_mod.SETTINGS, 'setValue') as set_val:
             s_dlg = sd_mod.SettingsDialog(None)
-            self.assertEqual([s_dlg.vtfFormatBox.itemData(i) for i in range(s_dlg.vtfFormatBox.count())], ['DXT5', 'RGBA8888'])
+            self.assertEqual([s_dlg.vtfFormatBox.itemData(i) for i in range(s_dlg.vtfFormatBox.count())], ['DXT5', 'RGBA8888', 'BC7'])
             s_dlg.vtfFormatBox.setCurrentIndex(1)
             set_val.assert_called_with(SETTINGS_VTF_FORMAT, 'RGBA8888')
             s_dlg.close()
@@ -429,6 +439,115 @@ class SkinTests(unittest.TestCase):
             self.assertEqual(sum(1 for is_norm, _ in converted if is_norm), 1)
             vmt = next((root / 'source_export').rglob('*.vmt')).read_text()
             self.assertIn('$detail ', vmt)
+
+    def test_load_builtin_target_falls_back_to_secondary_cdn(self):
+        buf = BytesIO()
+        Image.new('RGBA', (4, 4), (5, 6, 7, 8)).save(buf, format='DDS')
+        h = 'paecczt3l76gmncimncbdt3hhnx4hw6r-grlmi'
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            ok_resp = unittest.mock.Mock(content=b'DDSX_OK')
+            calls = []
+            def fake_get(url, timeout=30):
+                calls.append(url)
+                if 'dldata-aws.warthunder.com' in url:
+                    raise OSError('SSL EOF')
+                return ok_resp
+            with patch('requests.get', side_effect=fake_get), \
+                 patch('util.wtskins.DDSx') as ddsx_cls:
+                ddsx_cls.return_value.getDDS.return_value = buf.getvalue()
+                out = _loadBuiltinTarget(root, f'dldata:{h}', 'ztz_99a_body_c')
+            self.assertEqual(calls, [
+                'https://dldata-aws.warthunder.com/production/pa/ecczt3l76gmncimncbdt3hhnx4hw6r-grlmi.ddsx',
+                'https://dldata-warthunder.cdn.gaijin.net/production/pa/ecczt3l76gmncimncbdt3hhnx4hw6r-grlmi.ddsx',
+            ])
+            self.assertEqual(out, buf.getvalue())
+            self.assertEqual((root / 'cache/content/pa/ecczt3l76gmncimncbdt3hhnx4hw6r-grlmi.ddsx').read_bytes(), b'DDSX_OK')
+
+    def test_downloadable_index_refresh_and_builtin_discovery_without_regional_vromfs(self):
+        sample_index = {
+            'cn_ztz_99a#digital': {
+                'modelName': 'cn_ztz_99a',
+                'mangledID': 'digital',
+                'ztz_99a_body_c*': {'lod0': 'paecczt3l76gmncimncbdt3hhnx4hw6r-grlmi', 'param': 'camo_skin_tex'},
+            },
+            'us_m1a2_sep3_abrams#td': {
+                'modelName': 'us_m1a2_sep3_abrams',
+                'mangledID': 'td',
+                'us_m1a2_body_c*': {'lod0': 'ab123456', 'param': 'camo_skin_tex'},
+            },
+        }
+        import json as _json
+        payload = _json.dumps(sample_index).encode('utf-8')
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertFalse(hasLocalDownloadableSkins(root))
+            resp = unittest.mock.Mock(text=payload.decode('utf-8'), content=payload)
+            with patch('requests.get', return_value=resp):
+                count = refreshDownloadableSkinsIndex(root)
+            self.assertEqual(count, 2)
+            self.assertTrue(hasLocalDownloadableSkins(root))
+            self.assertTrue(downloadableSkinsCachePath(root).is_file())
+
+            fake_units = [('cn_ztz_99a', 'gamedata/units/tankmodels/cn_ztz_99a.blk', {
+                'skin': {'name': 'sand', 'replace_tex': {'from': 'ussr_camo_green*', 'to': 'cn_camo_sand*'}}
+            })]
+            with patch('util.wtskins._findUnitBlks', return_value=fake_units), \
+                 patch('util.wtskins._openVromfs', return_value=None), \
+                 patch('util.wtskins._skinLocTable', return_value={'cn_ztz_99a/digital': '数码迷彩', 'skin/sand': '沙漠迷彩'}), \
+                 patch('util.wtskins._skinLocAliases', return_value={}):
+                skins = builtinSkins(root, 'ztz_99a', 'zh_CN')
+            self.assertEqual([s['id'] for s in skins], ['wt:cn_ztz_99a#digital', 'wt:cn_ztz_99a#sand'])
+            self.assertEqual([s['source'] for s in skins], ['download', 'local'])
+            self.assertEqual(skins[0]['label'], '数码迷彩 (digital)')
+
+    def test_userskin_set_tex_camo_skin_tex_compositing(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            p = root / 'digital_user.zip'
+            skin_buf = BytesIO()
+            Image.new('RGBA', (4, 4), (35, 110, 45, 255)).save(skin_buf, format='DDS')
+            blk = (
+                'name:t="user"\n'
+                'set_tex{\n'
+                '  from:t="ztz_99a_body_c*"\n'
+                '  to:t="body_digital.dds"\n'
+                '  param:t="camo_skin_tex"\n'
+                '}\n'
+            )
+            with zipfile.ZipFile(p, 'w') as z:
+                z.writestr('Skin/ztz_99a.blk', blk)
+                z.writestr('Skin/body_digital.dds', skin_buf.getvalue())
+
+            self.assertEqual(skinDirectives(blk), [('ztz_99a_body_c*', 'body_digital.dds', 'camo_skin_tex')])
+            skin = SkinArchive(p, 'ztz_99a')
+            self.assertEqual(skin.rules, [('ztz_99a_body_c*', 'Skin/body_digital.dds')])
+            self.assertEqual(skin.ruleSpecs, [('ztz_99a_body_c*', 'Skin/body_digital.dds', 'camo_skin_tex')])
+
+            qc = root / 'ztz_99a.qc'
+            qc.write_text('$cdmaterials "models/wt_glide/ztz_99a"\n')
+            (root / 'textures').mkdir()
+            base_buf = BytesIO()
+            Image.new('RGBA', (4, 4), (80, 70, 60, 0)).save(base_buf, format='DDS')
+            (root / 'textures/ztz_99a_body_cm.dds').write_bytes(base_buf.getvalue())
+
+            mat = MaterialData()
+            mat.cls, mat.par = 'dynamic_masked_tank', ''
+            mat.addTexSlot('t0', 'ztz_99a_body_c*')
+            mat.addTexSlot('t1', 'ussr_camo_green*')
+            paths = TexturePathDict('wt_glide')
+            converted = []
+            def convert(args, **kw):
+                fp = Path(args[args.index('-file') + 1])
+                with Image.open(fp) as img:
+                    converted.append(img.convert('RGBA').getpixel((0, 0)))
+                fp.with_suffix('.vtf').write_bytes(b'vtf')
+            with patch('util.wtskins.subprocess.run', side_effect=convert):
+                report = importSkins(qc, [mat], paths, [p], 'converter', 'ztz_99a')
+            self.assertEqual(len(report), 1)
+            self.assertIn((35, 110, 45, 255), converted)
+            vmt = next((root / 'source_export').rglob('*.vmt')).read_text()
+            self.assertNotIn('$detail', vmt)
 
 
 if __name__ == '__main__':

@@ -7,9 +7,10 @@ sys.path.append(path.dirname(path.dirname(path.abspath(__file__))))
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QDialog, QWidget, QCheckBox, QLineEdit, QPushButton, QFileDialog, QVBoxLayout, QHBoxLayout, QTabWidget, QLabel, QComboBox, QFormLayout, QApplication
 from PyQt5.uic import loadUi
-from util.misc import getUIPath, openFile
+from util.misc import getUIPath, openFile, detectWarThunderDir
 from util.enums import *
 from util.settings import SETTINGS
+from util.vtf import detectVtfCmd, isFicoolVtfCmd
 from util.i18n import tr, translateUi, LANG_AUTO, LANG_EN, LANG_ZH_CN, LANGUAGE
 from gui.theme import applyTheme
 
@@ -81,12 +82,13 @@ class SettingsDialog(QDialog):
 		self.setupCheckBox(self.noMDL, SETTINGS_NO_MDL)
 		self.setupCheckBox(self.dontExportExistingTextures, SETTINGS_DONT_EXPORT_EXISTING_TEXTURES)
 		self.setupVtfFormatBox()
+		self.setupGameDirControls()
 
 
 		self.studiomdlLine.setText(SETTINGS.getValue(SETTINGS_STUDIOMDL_PATH))
 		self.studioMdlBtn.clicked.connect(lambda: self.selectFile(tr("Select StudioMDL binary"), ["*.exe"], SETTINGS_STUDIOMDL_PATH, self.studiomdlLine))
 
-		self.vtfCmdLine.setText(SETTINGS.getValue(SETTINGS_VTFCMD_PATH))
+		self.vtfCmdLine.setText(SETTINGS.getValue(SETTINGS_VTFCMD_PATH) or detectVtfCmd(""))
 		self.vtfCmdBtn.clicked.connect(lambda: self.selectFile(tr("Select VTFCmd binary"), ["*.exe"], SETTINGS_VTFCMD_PATH, self.vtfCmdLine))
 
 		self.gameInfoLine.setText(SETTINGS.getValue(SETTINGS_GAMEINFO_PATH))
@@ -128,10 +130,51 @@ class SettingsDialog(QDialog):
 		self.vtfFormatBox = QComboBox()
 		self.vtfFormatBox.addItem("DXT5", VTF_FORMAT_DXT5)
 		self.vtfFormatBox.addItem("RGBA8888", VTF_FORMAT_RGBA8888)
+		self.vtfFormatBox.addItem(tr("BC7 (VTFLib++)"), VTF_FORMAT_BC7)
 		self.selectComboData(self.vtfFormatBox, SETTINGS.getValue(SETTINGS_VTF_FORMAT))
 		self.vtfFormatBox.currentIndexChanged.connect(self.vtfFormatChanged)
 		row.addWidget(self.vtfFormatBox)
 		self.verticalLayout_2.addLayout(row)
+
+	def setupGameDirControls(self):
+		self.autoMountCheck = QCheckBox(tr("Auto-load game folder on startup"))
+		self.setupCheckBox(self.autoMountCheck, SETTINGS_AUTO_MOUNT_GAME)
+		self.verticalLayout_2.addWidget(self.autoMountCheck)
+
+		row = QHBoxLayout()
+		row.addWidget(QLabel(tr("War Thunder folder")))
+		self.gameDirLine = QLineEdit()
+		self.gameDirLine.setReadOnly(True)
+		self.gameDirLine.setText(SETTINGS.getValue(SETTINGS_GAME_DIR) or detectWarThunderDir())
+		row.addWidget(self.gameDirLine)
+
+		browseBtn = QPushButton("...")
+		browseBtn.setMaximumWidth(36)
+		browseBtn.clicked.connect(self.selectGameDir)
+		row.addWidget(browseBtn)
+
+		detectBtn = QPushButton(tr("Auto-detect"))
+		detectBtn.clicked.connect(self.autoDetectGameDir)
+		row.addWidget(detectBtn)
+		self.verticalLayout_2.addLayout(row)
+
+	def selectGameDir(self):
+		dialog = openFile(self, title = tr("Select War Thunder folder"), fileMode = QFileDialog.DirectoryOnly)
+		if dialog is None:
+			return
+		chosen = dialog.selectedFiles()[0]
+		self.gameDirLine.setText(chosen)
+		SETTINGS.setValue(SETTINGS_GAME_DIR, chosen)
+
+	def autoDetectGameDir(self):
+		found = detectWarThunderDir()
+		if found:
+			self.gameDirLine.setText(found)
+			SETTINGS.setValue(SETTINGS_GAME_DIR, found)
+		detectedVtf = detectVtfCmd("")
+		if detectedVtf and isFicoolVtfCmd(detectedVtf):
+			self.vtfCmdLine.setText(detectedVtf)
+			SETTINGS.setValue(SETTINGS_VTFCMD_PATH, detectedVtf)
 
 	def vtfFormatChanged(self):
 		SETTINGS.setValue(SETTINGS_VTF_FORMAT, self.vtfFormatBox.currentData())

@@ -33,10 +33,10 @@ class WeaponTest(unittest.TestCase):
         bomb = {'weapon': {'blk': 'bomb', 'weaponBlk': {'bomb': {'mass': 200, 'explosiveMass': 100}}, 'arcadeReload': 60}}
         blocks = aircraftWeaponBlocks([bomb], {'bomb': 5, 'gun': 10})
         self.assertIn('"bomb":5', blocks['serverSetup'].replace(' ', ''))
-        self.assertIn('ents.Create( "glide_projectile" )', blocks['serverCreateFeatures'])
+        self.assertIn('ents.Create("glide_projectile")', blocks['serverCreateFeatures'])
         self.assertIn('missile.velocity = vehicle:GetVelocity()', blocks['serverCreateFeatures'])
         self.assertIn('if self.WTTriggerHeld then return end', blocks['serverCreateFeatures'])
-        self.assertIn('weapon.ReloadDelay = reloadTimes.gun or weapon.ReloadDelay', blocks['serverCreateFeatures'])
+        self.assertIn('weapon.ReloadDelay = reload_times.gun or weapon.ReloadDelay', blocks['serverCreateFeatures'])
 
     def test_external_gun_pods_stay_independently_selectable(self):
         from util.glide import aircraftGuns
@@ -115,18 +115,18 @@ class WeaponTest(unittest.TestCase):
             clientCleanup = blocks['clientCleanup']
             serverCreate = blocks['serverCreateFeatures']
             self.assertIn('round.container == mount.container', serverCreate)
-            self.assertIn('vehicle:SetNW2Bool( mount.container, true )', serverCreate)
-            self.assertIn('self.Vehicle:SetNW2Bool( mount.container, false )', serverCreate)
+            self.assertIn('vehicle:SetNW2Bool(mount.container, true)', serverCreate)
+            self.assertIn('self.Vehicle:SetNW2Bool(mount.container, false)', serverCreate)
             self.assertIn('self.wtDroppedPods', clientDraw)
             self.assertIn('pod.Model:Remove()', clientCleanup)
             with self.assertRaisesRegex(ValueError, 'independent shell'):
                 aircraftWeaponBlocks([mount])
             self.assertIn(pod['model'], blocks['clientSetup'])
-            self.assertIn('ClientsideModel( mount.model', clientDraw)
-            self.assertIn('self:GetNW2Bool( mount.prefix, false )', clientDraw)
-            self.assertIn('vehicle:SetNW2Bool( mount.prefix, true )', serverCreate)
-            self.assertIn('self.Vehicle:SetNW2Bool( mount.prefix, false )', serverCreate)
-            self.assertIn('if IsValid( model ) then model:Remove() end', clientCleanup)
+            self.assertIn('ClientsideModel(mount.model', clientDraw)
+            self.assertIn('self:GetNW2Bool(mount.prefix, false)', clientDraw)
+            self.assertIn('vehicle:SetNW2Bool(mount.prefix, true)', serverCreate)
+            self.assertIn('self.Vehicle:SetNW2Bool(mount.prefix, false)', serverCreate)
+            self.assertIn('if IsValid(model) then model:Remove() end', clientCleanup)
 
     def test_launcher_aliases_share_projectile_group(self):
         import json
@@ -134,7 +134,7 @@ class WeaponTest(unittest.TestCase):
         mounts = [{'weapon': {'trigger': 'aam', 'blk': name, 'weaponBlk': {'rocket': {'bulletName': 'pl8b'}}}}
                   for name in ('cn_pl8b_default.blk', 'cn_pl8b.blk')]
         blocks = aircraftWeaponBlocks(mounts)
-        groups = json.loads(re.search(r'local missileGroups = util\.JSONToTable\( \[==\[(.*?)\]==\] \)', blocks['serverSetup'])[1])
+        groups = json.loads(re.search(r'local missile_groups = util\.JSONToTable\(\[==\[(.*?)\]==\]\)', blocks['serverSetup'])[1])
         self.assertEqual([len(g) for g in groups], [2])
 
     def test_runtime_uses_single_mount_and_restores_only_own_group(self):
@@ -142,9 +142,9 @@ class WeaponTest(unittest.TestCase):
         blocks = aircraftWeaponBlocks([mount, mount])
         serverCreate = blocks['serverCreateFeatures']
         self.assertIn('local mount = self.WTMounts[index]', serverCreate)
-        self.assertIn('if not IsValid( missile ) then return end', serverCreate)
-        self.assertIn('vehicle:FindBodygroupByName( mount.prefix ), 1', serverCreate)
-        self.assertIn('for _, mount in ipairs( self.WTMounts )', serverCreate)
+        self.assertIn('if not IsValid(missile) then return end', serverCreate)
+        self.assertIn('vehicle:FindBodygroupByName(mount.prefix), 1', serverCreate)
+        self.assertIn('for _, mount in ipairs(self.WTMounts)', serverCreate)
         self.assertIn('self.projectileOffsetIndex = 0', serverCreate)
         self.assertIn('index ~= self.weaponState.index', blocks['serverWeaponThink'])
 

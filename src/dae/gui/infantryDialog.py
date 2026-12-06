@@ -15,10 +15,11 @@ from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLab
 from util.enums import SETTINGS_DONT_EXPORT_EXISTING_TEXTURES, SETTINGS_EXPORT_GAMEINFO, SETTINGS_EXPORT_SMD, \
 	SETTINGS_FORCE_DDS_CONVERSION, SETTINGS_GAMEINFO_PATH, SETTINGS_NO_MDL, SETTINGS_NO_TEX_EXPORT, \
 	SETTINGS_OUTPUT_FOLDER, SETTINGS_STUDIOMDL_PATH, SETTINGS_VTFCMD_PATH, SETTINGS_VTF_FORMAT, \
-	VTF_FORMAT_DXT5, VTF_FORMAT_RGBA8888
+	VTF_FORMAT_BC7, VTF_FORMAT_DXT5, VTF_FORMAT_RGBA8888
 from util.i18n import tr
 from util.misc import LIB_FOLDER
 from util.settings import SETTINGS
+from util.vtf import detectVtfCmd
 from gui.previewDialog import PreviewDialog, buildMeshParts
 from util.infantry import SLOT_LABELS, SLOT_ORDER, assembleCharacter, clearCatalogs, detectInfantryRoot, \
 	exportInfantryObj, exportInfantrySource, getCatalog, validateInfantrySourceTools
@@ -59,6 +60,7 @@ class InfantryExportDialog(QDialog):
 		self.vtfFormatCombo = QComboBox()
 		self.vtfFormatCombo.addItem("DXT5", VTF_FORMAT_DXT5)
 		self.vtfFormatCombo.addItem("RGBA8888", VTF_FORMAT_RGBA8888)
+		self.vtfFormatCombo.addItem(tr("BC7 (VTFLib++)"), VTF_FORMAT_BC7)
 		curVtf = SETTINGS.getValue(SETTINGS_VTF_FORMAT) or VTF_FORMAT_DXT5
 		vtfIdx = self.vtfFormatCombo.findData(curVtf)
 		self.vtfFormatCombo.setCurrentIndex(vtfIdx if vtfIdx >= 0 else 0)
@@ -377,7 +379,7 @@ class InfantryTab(QWidget):
 		exportToGame = bool(SETTINGS.getValue(SETTINGS_EXPORT_GAMEINFO))
 		compiler = SETTINGS.getValue(SETTINGS_STUDIOMDL_PATH)
 		gameInfo = SETTINGS.getValue(SETTINGS_GAMEINFO_PATH)
-		vtfCmd = SETTINGS.getValue(SETTINGS_VTFCMD_PATH) or VTFCMD_PATH
+		vtfCmd = detectVtfCmd(SETTINGS.getValue(SETTINGS_VTFCMD_PATH))
 
 		if opts["format"] == "source":
 			SETTINGS.setValue(SETTINGS_VTF_FORMAT, opts["vtfFormat"])

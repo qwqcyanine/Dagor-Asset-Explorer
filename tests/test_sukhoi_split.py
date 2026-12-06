@@ -16,8 +16,8 @@ class SukhoiSplitTests(unittest.TestCase):
                                   nozzleModel='models/wt_glide/su_33_nozzles.mdl')
         self.assertIn('su_33_nozzles.mdl', lua)
         self.assertIn('self.wtNozzleModel:SetupBones()', lua)
-        self.assertIn('self.wtNozzleModel:SetSkin( self:GetSkin() )', lua)
-        self.assertIn('self.wtNozzleModel:ManipulateBoneAngles( nozzleBone, LerpAngle', lua)
+        self.assertIn('self.wtNozzleModel:SetSkin(self:GetSkin())', lua)
+        self.assertIn('self.wtNozzleModel:ManipulateBoneAngles(nozzle_bone, LerpAngle', lua)
         self.assertIn('self.wtNozzleModel:Remove()', lua)
         self.assertEqual(lua.count('\nif CLIENT then\n'), 1)
         self.assertEqual(lua.count('\nif SERVER then\n'), 1)
@@ -53,8 +53,8 @@ class SukhoiSplitTests(unittest.TestCase):
             writeAddon(d, 'wt_j_16', 'J16', 'models/wt_glide/j_16.mdl', skeleton, {'fm': {}},
                        nozzleModel='models/wt_glide/j_16_nozzles.mdl')
             text = (Path(d) / 'lua/entities/wt_j_16.lua').read_text()
-            self.assertIn('ClientsideModel( "models/wt_glide/j_16_nozzles.mdl"', text)
-            self.assertIn('self.wtNozzleModel:SetSkin( self:GetSkin() )', text)
+            self.assertIn('ClientsideModel("models/wt_glide/j_16_nozzles.mdl"', text)
+            self.assertIn('self.wtNozzleModel:SetSkin(self:GetSkin())', text)
 
     def test_remaps_vertices_and_animation_without_changing_coordinates(self):
         smd = '''version 1

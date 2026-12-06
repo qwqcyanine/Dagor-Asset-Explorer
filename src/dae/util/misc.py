@@ -1,5 +1,6 @@
 import sys
 import math
+import re
 from os import path
 from ctypes import cdll
 from typing import Iterable
@@ -131,3 +132,123 @@ def formatBytes(size):
 		n += 1
 	
 	return str(round(size)) + powerLabels[n]
+
+
+def isWarThunderDir(folder:str) -> bool:
+	"""Return True if folder looks like a War Thunder install root."""
+	if not folder or not path.isdir(folder):
+		return False
+	return (
+		path.isfile(path.join(folder, "aces.vromfs.bin"))
+		or path.isdir(path.join(folder, "content", "base", "res"))
+	)
+
+
+def defaultMountSubdir(gameDir:str) -> str:
+	"""Resolve the best mountable asset subfolder inside a War Thunder directory (fast cold start)."""
+	if not gameDir or not path.isdir(gameDir):
+		return ""
+	for rel in (path.join("content", "base", "res"), "content"):
+		cand = path.join(gameDir, rel)
+		if path.isdir(cand):
+			return cand
+	return gameDir
+
+
+def findWarThunderRootFromPath(anyPath:str) -> str:
+	"""Walk upward from an opened asset folder to find the enclosing War Thunder root, or ''."""
+	cur = path.abspath(anyPath) if anyPath else ""
+	if cur and path.isfile(cur):
+		cur = path.dirname(cur)
+	for _ in range(8):
+		if not cur:
+			break
+		if isWarThunderDir(cur):
+			return cur
+		parent = path.dirname(cur)
+		if parent == cur:
+			break
+		cur = parent
+	return ""
+
+
+def _steamLibraryPaths() -> list[str]:
+	"""Return Steam library root folders discovered from Windows registry + libraryfolders.vdf."""
+	steamRoots = []
+	try:
+		import winreg
+		for hive, subkey, valName in (
+			(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+			(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+			(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+		):
+			try:
+				with winreg.OpenKey(hive, subkey) as key:
+					val, _ = winreg.QueryValueEx(key, valName)
+					if isinstance(val, str) and path.isdir(val):
+						norm = path.normpath(val)
+						if norm not in steamRoots:
+							steamRoots.append(norm)
+			except OSError:
+				pass
+	except ImportError:
+		pass
+
+	for fallback in (r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam", r"D:\Steam", r"D:\SteamLibrary"):
+		if path.isdir(fallback) and path.normpath(fallback) not in steamRoots:
+			steamRoots.append(path.normpath(fallback))
+
+	libs = list(steamRoots)
+	for root in list(steamRoots):
+		vdf = path.join(root, "steamapps", "libraryfolders.vdf")
+		if not path.isfile(vdf):
+			continue
+		try:
+			with open(vdf, "r", encoding = "utf-8", errors = "ignore") as f:
+				text = f.read()
+			for m in re.finditer(r'"path"\s+"([^"]+)"', text):
+				libPath = path.normpath(m.group(1).replace("\\\\", "\\"))
+				if path.isdir(libPath) and libPath not in libs:
+					libs.append(libPath)
+		except OSError:
+			pass
+	return libs
+
+
+def detectWarThunderDir() -> str:
+	"""Auto-detect local War Thunder installation directory via Steam libraries, Gaijin registry, and common paths."""
+	for lib in _steamLibraryPaths():
+		cand = path.join(lib, "steamapps", "common", "War Thunder")
+		if isWarThunderDir(cand):
+			return path.normpath(cand)
+
+	try:
+		import winreg
+		for hive, subkey, valName in (
+			(winreg.HKEY_CURRENT_USER, r"Software\Gaijin\WarThunder", "install_dir"),
+			(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 236390", "InstallLocation"),
+			(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 236390", "InstallLocation"),
+		):
+			try:
+				with winreg.OpenKey(hive, subkey) as key:
+					val, _ = winreg.QueryValueEx(key, valName)
+					if isinstance(val, str) and isWarThunderDir(val):
+						return path.normpath(val)
+			except OSError:
+				pass
+	except ImportError:
+		pass
+
+	for drive in ("C", "D", "E", "F"):
+		for sub in (
+			r"WarThunder",
+			r"War Thunder",
+			r"Games\WarThunder",
+			r"Games\War Thunder",
+			r"SteamLibrary\steamapps\common\War Thunder",
+		):
+			cand = f"{drive}:\\{sub}"
+			if isWarThunderDir(cand):
+				return path.normpath(cand)
+
+	return ""
